@@ -8,17 +8,21 @@ translated to C and built on your own PC from your own disc. This is not an emul
 
 <h2>Features</h2>
 
+- Supports the PAL and US versions of the game
 - Up to 4K resolution
 - 16:9 widescreen and 21:9 ultrawide
-- Optional 60 Hz for PAL versions
+- Optional 60 Hz for the PAL version
 - Up to 16x anisotropic filtering
-- Full mouse and keyboard support with direct mouse look in-game
+- Colors matched to real PAL and NTSC consoles
+- Full mouse and keyboard support with direct mouse look
+- Controller support with custom button mapping
 - Mouse cursor in all menus
-- Launcher for settings, key bindings and easy updates
+- In-game settings in the main menu
+- Key and button mapping in the pause menu
+- Launcher for video settings and easy updates
 - Easy-to-use installer that brings everything it needs
-- Original mode to play the game as on the console
-- Optional console-accurate picture with the original anti-aliasing and softening
-
+- Original mode to play the game as it was on the console
+  
 <h2>What you need</h2>
 
 - Windows 10 or 11, 64-bit, and a DirectX 11 graphics card
