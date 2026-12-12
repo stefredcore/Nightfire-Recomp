@@ -530,6 +530,20 @@ int nf_enhanced(void)
     return s_nf_enhanced;
 }
 
+/* The main menu's Quit (manual_main.c): the run ends as when the window is
+ * closed (fb_present.c, WM_CLOSE) -- the exit hook's reporting, then
+ * TerminateProcess, since the guest threads are still running. */
+void recomp_exit_hook_run(const char *why);   /* platform/recomp_exit_hook.h */
+
+void nf_quit(void)
+{
+    fprintf(stderr, "  [MENU] Quit: exiting\n");
+    recomp_exit_hook_run("quit");
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
 /* PC prompts, for both images (manual_main.c, manual_driving.c): the keys
  * mkb.ini binds, named as a button prompt shows them in place of a
  * controller's button. mkb_bound_key gives the n-th key of a pad control
@@ -712,6 +726,19 @@ static void nf_start_setup(const char *cmdline)
      * texts), on an NTSC one eurocom\30_fps and ntsc\eng, and the vblanks
      * come at 50 or 60 Hz to match (the toolkit's vblank_hz). */
     nf_default("RECOMP_CONSOLE_REGION", nf_disc_is_pal() ? "pal" : "ntsc");
+    /* The levels a console's picture comes out with, in either mode, from
+     * captures of it (the game's own settings) set against the same frames
+     * here, every channel after the game's gamma ramp: a North-American one
+     * (480i) gives (value - 11) * 1.10, a European one (576i, menu, Alpine
+     * on foot and driving) (value - 8) * 1.02 -- darker shadows, the light
+     * nearly as it is. */
+    {
+        extern void xbox_FramebufferWindowSetLevels(float black, float gain);
+        if (nf_disc_is_pal())
+            xbox_FramebufferWindowSetLevels(8.0f, 1.02f);
+        else
+            xbox_FramebufferWindowSetLevels(11.0f, 1.10f);
+    }
     nf_default("RECOMP_AC97_READY", "1");
     /* A hang (60 s without progress) is reported with a stack in the log. */
     nf_default("RECOMP_WATCHDOG_SECS", "60");
@@ -941,6 +968,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         _putenv("RECOMP_GPUBE_ANISO=");
         _putenv("RECOMP_VIDEO_FLAGS=");
         _putenv("RECOMP_DISPLAY_ASPECT=");
+        /* The game asks the TV encoder for flicker filter 5, yet a console's
+         * picture, captured at 480i and 480p alike, shows no line mixed with
+         * its neighbours: the original mode shows the lines as they are. */
+        _putenv("RECOMP_FLICKER_FILTER=0");
     }
     printf("Mode: %s\n", nf_enhanced() ? "enhanced" : "original");
 
@@ -1125,11 +1156,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 #ifndef NIGHTFIRE_DRIVING
     /* 60 Hz on a European disc (NF_PAL60): the game takes its movies from
      * eurocom\30_fps then (sub_000E8A90 picks the name at 0x1620FC); the
-     * European disc has them, the same names, in 25_fps. */
-    if (nf_enhanced() && getenv("NF_PAL60")) {
+     * European disc has them, the same names, in 25_fps. Set on every
+     * European disc in enhanced mode, not only when it starts at 60 Hz: the
+     * settings page switches to 60 while playing, and the menu's background
+     * movie, opened again as it loops, was then not found. */
+    if (nf_enhanced() && nf_disc_is_pal())
         memcpy((uint8_t *)g_xbox_mem_offset + 0x1620FC, "25_fps", 6);
-        fprintf(stderr, "[BOOT] 60 Hz: the movies from eurocom\\25_fps\n");
-    }
 #endif
 #ifdef NIGHTFIRE_DRIVING
     /* Driving plays its own mission intro/outro movies (NTSC\eng\*.mad,

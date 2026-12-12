@@ -729,10 +729,13 @@ static int rt_relayout_gpu(Rt *r, int swz)
  * everything in shadow mode, which compares against the CPU rasteriser. The
  * caller sets it only for the enhanced game (src/main.c). */
 static int rt_drop_aa(void);
+/* The factors, worked out once from the variables; -1 again (be_flip, after
+ * nf_backend_display_changed) to work them out anew. */
+static float s_scale_fx = -1.0f, s_scale_fy = -1.0f;
 
 static void rt_scale_xy(float *out_x, float *out_y)
 {
-    static float fx = -1.0f, fy = -1.0f;
+    float fx = s_scale_fx, fy = s_scale_fy;
     if (fy < 0.0f) {
         const char *e = getenv("RECOMP_GPUBE_SCALE"), *ex = getenv("RECOMP_GPUBE_SCALE_X");
         const char *a = getenv("RECOMP_DISPLAY_ASPECT"), *sz = getenv("RECOMP_GPUBE_SIZE");
@@ -782,6 +785,8 @@ static void rt_scale_xy(float *out_x, float *out_y)
         if (fx != 1.0f || fy != 1.0f)
             fprintf(stderr, "[GPUBE] drawing at %.3fx the title's width and %.3fx its height\n",
                     fx, fy);
+        s_scale_fx = fx;
+        s_scale_fy = fy;
     }
     *out_x = fx;
     *out_y = fy;
@@ -804,14 +809,6 @@ static int rt_drop_aa(void)
             fprintf(stderr, "[GPUBE] anti-aliased surfaces drawn at the shown size\n");
     }
     return on;
-}
-
-/* Drawn at another size than the title's. */
-static int rt_scaled(void)
-{
-    float fx, fy;
-    rt_scale_xy(&fx, &fy);
-    return fx != 1.0f || fy != 1.0f;
 }
 
 /* sf: large pixels per title pixel; ssz: the source's size in pixels. */
@@ -2129,10 +2126,14 @@ static D3D11_TEXTURE_ADDRESS_MODE addr_mode(uint32_t nv)
 /* RECOMP_GPUBE_ANISO=n (2..16): anisotropic filtering for what the title
  * filters with tent and mip levels, so a floor seen at a flat angle stays
  * sharp into the distance. The console has none here. The caller sets it only
- * for the enhanced game (src/main.c). */
+ * for the enhanced game (src/main.c); nf_backend_set_aniso changes it while
+ * running (the settings page). The samplers are cached by their description,
+ * so the next draws take new ones. */
+static volatile int s_aniso = -1;
+
 static uint32_t aniso(void)
 {
-    static int n = -1;
+    int n = s_aniso;
     if (n < 0) {
         const char *e = getenv("RECOMP_GPUBE_ANISO");
         n = e ? atoi(e) : 1;
@@ -2142,8 +2143,14 @@ static uint32_t aniso(void)
             n = 16;
         if (n > 1)
             fprintf(stderr, "[GPUBE] anisotropic filtering %dx\n", n);
+        s_aniso = n;
     }
     return (uint32_t)n;
+}
+
+void nf_backend_set_aniso(int n)
+{
+    s_aniso = n < 2 || nv2a_backend_shadow() ? 1 : n > 16 ? 16 : n;
 }
 
 static ID3D11SamplerState *sampler(const Nv2aTexture *t)
@@ -2152,8 +2159,15 @@ static ID3D11SamplerState *sampler(const Nv2aTexture *t)
     /* Without the mip chain (RECOMP_GPUBE_MIPMAPS=0) as rc_texel does it:
      * tent (bilinear) for MAG 2, or MIN 2/4/6; nearest otherwise. */
     uint32_t mag = (t->filter >> 24) & 0xF, min = (t->filter >> 16) & 0xFF;
+    static uint32_t made_at;            /* the anisotropy the cached ones were made with */
     int i;
 
+    if (made_at != aniso()) {           /* changed while running: the old ones go */
+        for (i = 0; i < s_nsamp; i++)
+            ID3D11SamplerState_Release(s_samp[i].s);
+        s_nsamp = 0;
+        made_at = aniso();
+    }
     memset(&d, 0, sizeof d);
     if (mips_on()) {
         /* As the title set them. MIN: 1 box and 2 tent at LOD 0; 3/4 box/tent
@@ -3218,13 +3232,16 @@ void nf_backend_menu_box(int on, int x0, int y0, int x1, int y1)
     s_menu_box[0] = on;
 }
 
+static float s_hud_sq = -1.0f;      /* -1: from RECOMP_DISPLAY_ASPECT again */
+
 static float hud_squeeze(void)
 {
-    static float sq = -1.0f;
+    float sq = s_hud_sq;
     if (sq < 0.0f) {
         const char *e = getenv("RECOMP_DISPLAY_ASPECT");
         float x = 0.0f, y = 0.0f;
         sq = 1.0f;
+        s_wide_aspect = 4.0f / 3.0f;
         if (e && sscanf(e, "%f:%f", &x, &y) == 2 && x > 0.0f && y > 0.0f
                 && x / y > 4.0f / 3.0f + 0.01f) {
             s_wide_aspect = x / y;
@@ -3233,6 +3250,7 @@ static float hud_squeeze(void)
         if (sq < 1.0f)
             fprintf(stderr, "[GPUBE] widescreen: the world at %.3f, menus at 4:3, "
                             "HUD squeezed to %.3f\n", s_wide_aspect, sq);
+        s_hud_sq = sq;
     }
     return sq;
 }
@@ -3756,6 +3774,45 @@ static void shadow_report(void)
     memset(s_path, 0, sizeof s_path);
 }
 
+/* Resolution or Aspect Ratio changed while running (the settings page sets
+ * RECOMP_GPUBE_SIZE and RECOMP_DISPLAY_ASPECT anew, then calls this): at the
+ * next flip every surface is let go, so each is made again at the new size;
+ * the depth buffers go too. One at the title's size finishes its way to
+ * memory first, as every frame. A large one is not written back: memory
+ * then held the settings page, which the game showed from there for a
+ * moment as a mission loaded (lazy_wb leaves memory alone otherwise); its
+ * next frame is drawn anew anyway. The factors and the HUD's squeeze are
+ * worked out anew. */
+static volatile LONG s_display_changed;
+
+void nf_backend_display_changed(void)
+{
+    InterlockedExchange(&s_display_changed, 1);
+}
+
+static void display_redo(void)
+{
+    uint32_t i;
+
+    for (i = 0; i < MAX_RT; i++)
+        if (s_rt[i].tex) {
+            if (!s_rt[i].big)
+                rt_download(&s_rt[i]);
+            rt_free(&s_rt[i]);
+        }
+    for (i = 0; i < MAX_DS; i++) {
+        if (s_ds[i].dsv) ID3D11DepthStencilView_Release(s_ds[i].dsv);
+        if (s_ds[i].tex) ID3D11Texture2D_Release(s_ds[i].tex);
+        memset(&s_ds[i], 0, sizeof s_ds[i]);
+    }
+    s_cur_rt = NULL;
+    s_cur_ds = NULL;
+    s_scale_fx = s_scale_fy = -1.0f;
+    s_hud_sq = -1.0f;
+    if (hud_squeeze() >= 1.0f)          /* 4:3 again: not the shape set before */
+        xbox_FramebufferWindowSetFrameAspect(4.0f / 3.0f);
+}
+
 static void be_flip(void)
 {
     uint32_t i;
@@ -3789,6 +3846,8 @@ static void be_flip(void)
      * may write it (image blits, a title clearing it by hand). */
     s_cur_rt = NULL;
     s_frame++;
+    if (InterlockedExchange(&s_display_changed, 0))
+        display_redo();
     if (hud_squeeze() < 1.0f)
         xbox_FramebufferWindowSetFrameAspect(s_world_seen ? s_wide_aspect : 4.0f / 3.0f);
     s_world_seen = 0;
@@ -3898,7 +3957,8 @@ static const Nv2aBackend s_backend = { be_clear, be_draw, be_flip, be_sync,
 void nightfire_gpu_backend_register(void)
 {
     nv2a_backend_register(&s_backend);
-    if (rt_scaled())
-        xbox_FramebufferWindowSetGpu(be_window_frame);
+    /* Also at the title's size: Resolution may change while running (a
+     * surface at the title's size gives no frame, and memory is shown). */
+    xbox_FramebufferWindowSetGpu(be_window_frame);
     fprintf(stderr, "[GPUBE] D3D11 back end registered\n");
 }

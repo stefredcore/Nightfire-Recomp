@@ -25,8 +25,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include "recomp_types.h"
 #include "recomp_funcs.h"
+#include "nf_settings.h"
+#include "nf_keys.h"
+#include "nf_pad.h"
 
 typedef void (*recomp_func_t)(void);
 
@@ -358,6 +362,20 @@ int nf_enhanced(void);  /* main.c: 0 in the original mode, where every
                          * enhancement below calls the title's code only */
 
 static uint32_t s_mouse_look_ctrl;   /* control block the mouse owns, 0 none */
+
+/* The mouse's look, its up and down turned round by the title's own Y axis
+ * setting too: [0x1FE6D0] (player 1's input block, 0x158 bytes a player;
+ * 1 inverted), what the pause menu's CONTROLS tab switches with X -- one
+ * setting for the controller and the mouse. mkb.ini's invert_y turns it
+ * round once more. */
+static int mouse_look(double *yaw, double *pitch)
+{
+    if (!mkb_mouse_look(yaw, pitch))
+        return 0;
+    if (MEM8(0x1FE6D0) & 1)
+        *pitch = -*pitch;
+    return 1;
+}
 /* Whether player 1's right mouse button aims (weapon_scoped), read below while the title is using
  * the entity. The entity itself is not kept: it is freed when a level section
  * ends, and the input hook runs after that with nothing left to read. */
@@ -412,7 +430,7 @@ static void missile_look(void)
     if (!s_player_missile)
         return;
     s_player_missile = 0;           /* the look step sets it again */
-    if (!mkb_mouse_look(&yaw, &pitch) || k <= 0.0)
+    if (!mouse_look(&yaw, &pitch) || k <= 0.0)
         return;
     yaw *= 3.14159265358979 / 180.0;
     pitch *= 3.14159265358979 / 180.0;
@@ -468,7 +486,7 @@ void sub_000B7610(void)
         s_mouse_look_ctrl = 0;
     if (mode >= 10 && (mode <= 12 || mode == 16))
         return;
-    if (!mkb_mouse_look(&yaw, &pitch)) {
+    if (!mouse_look(&yaw, &pitch)) {
         s_mouse_look_ctrl = 0;
         return;
     }
@@ -580,14 +598,15 @@ static void mkb_command(int command, float keys)
  * short, sub_00094370 -> sub_0007FEA0, and leaves a sliding pause menu half
  * way); 0x20/0x21 are the menus' Y and X.
  * In play: 0x07 jump,
- * 0x08 crouch, 0x09 fire, 0x0E use/reload, 0x0D vision (sub_000B4EC0), 0x0F
+ * 0x08 crouch, 0x09 fire, 0x0E use/reload (apart: sub_000B86B0), 0x0D vision (sub_000B4EC0), 0x0F
  * and 0x10 previous and next weapon, 0x0A and 0x0B previous and next gadget,
  * 0x0C alternative fire (sub_000BA9EC), 0x13 manual aim. sub_000DE720 makes
  * D-pad up and down (0x15, 0x14) the zoom axis 0x06 = 0x14 - 0x15 and
  * clears them, so the zoom keys write that axis. */
 static const struct { const char *action; uint8_t cmd[2]; } k_mkb_cmds[] = {
     { "attack", { 0x09, 0xFF } }, { "aim", { 0x13, 0xFF } }, { "jump", { 0x07, 0xFF } },
-    { "duck", { 0x08, 0xFF } }, { "use", { 0x0E, 0xFF } }, { "vision", { 0x0D, 0xFF } },
+    { "duck", { 0x08, 0xFF } }, { "use", { 0x0E, 0xFF } }, { "reload", { 0x0E, 0xFF } },
+    { "vision", { 0x0D, 0xFF } },
     { "nextweapon", { 0x10, 0xFF } }, { "prevweapon", { 0x0F, 0xFF } },
     { "nextgadget", { 0x0B, 0xFF } }, { "prevgadget", { 0x0A, 0xFF } },
     { "pause", { 0x1E, 0x19 } }, { "menu_accept", { 0x1F, 0x19 } }, { "menu_back", { 0x22, 0x19 } },
@@ -595,6 +614,72 @@ static const struct { const char *action; uint8_t cmd[2]; } k_mkb_cmds[] = {
     { "menu_left", { 0x1C, 0xFF } }, { "menu_right", { 0x1D, 0xFF } },
     { "menu_y", { 0x20, 0xFF } }, { "menu_x", { 0x21, 0xFF } },
 };
+
+/* Use and reload apart. The pad has one button for both (command 0x0E).
+ * sub_0006C9A0(player, command, flags) answers whether a command is down
+ * (its flag byte at 0x1FE7D4 + player * 0x158 + command). The weapon's code
+ * asks it for 0x0E from 0xBBB8C (sub_000BB300) and on a press first tries
+ * to use what is near (sub_000B86B0, from 0xBBBAF only: AL set if it used
+ * something); only if nothing was used it reloads (the weapon's state 6).
+ * The other askers of 0x0E use things too. So with keys on +reload: the
+ * weapon's press comes from either key; a +reload key alone skips the use
+ * (nothing used, so a reload), a +use key alone reports a use (so never a
+ * reload); every other asker answers the +use keys only. The pad's button,
+ * down too, stays as it was. With no key on +reload, +use does both, as
+ * before. Player 1 only: the keys are player 1's. */
+extern void sub_0006C9A0_gen(void);
+extern void sub_000B86B0_gen(void);
+const char *mkb_bound_key(const char *name, int n);   /* xboxrecomp mkb_input.h */
+static int s_use_key, s_reload_key = -1, s_use_pad;   /* -1: use and reload not apart */
+/* Player 1's pad on the layout Custom (pad_custom_frame): its use and reload
+ * buttons down, and whether they are two. */
+static int s_pad_custom0, s_pad_use_btn, s_pad_reload_btn, s_pad_split;
+
+/* Before the keys add theirs (sub_000DE720): whether the pad's button gives
+ * 0x0E in one of the game's layouts, and what asks for use and for reload --
+ * the keys (+use alone does both while +reload has no key) and Custom's
+ * buttons. */
+static void use_reload_frame(void)
+{
+    int kb_apart = mkb_bound_key("+reload", 0) != NULL, kb_use = mkb_action("use");
+
+    s_use_pad = !s_pad_custom0 && MEMF(0x1FE6E4 + 0x0E * 4) != 0.0f;
+    s_use_key = kb_use || s_pad_use_btn;
+    s_reload_key = kb_apart || s_pad_split ? (kb_apart ? mkb_action("reload") : kb_use) || s_pad_reload_btn : -1;
+}
+
+static int use_reload_apart(void)
+{
+    return s_reload_key >= 0 && !s_use_pad;
+}
+
+void sub_0006C9A0(void)
+{
+    if (nf_enhanced() && use_reload_apart() && MEM16(g_esp + 4) == 0 && MEM32(g_esp + 8) == 0x0E
+            && MEM32(g_esp) != 0x000BBB8C && !s_use_key) {
+        g_eax = 0;                  /* not down; cdecl, ret */
+        g_esp += 4;
+        return;
+    }
+    sub_0006C9A0_gen();
+}
+
+void sub_000B86B0(void)
+{
+    if (nf_enhanced() && use_reload_apart() && MEM32(g_esp) == 0x000BBBAF) {
+        if (s_reload_key && !s_use_key) {
+            g_eax = 0;              /* nothing used: the reload; ret */
+            g_esp += 4;
+            return;
+        }
+        if (s_use_key && !s_reload_key) {
+            sub_000B86B0_gen();
+            g_eax = (g_eax & ~0xFFu) | 1;   /* as if used: no reload */
+            return;
+        }
+    }
+    sub_000B86B0_gen();
+}
 
 /* The menus with the mouse. The frontend runs up to five windows of 0x1D8
  * bytes from 0x25F1D0 (sub_00094370): +0x1B4 counts its use, +0x1D1 is set
@@ -648,25 +733,31 @@ static int menu_takes_input(int i)
     return MEM8(win + 0x1D1) && !(i && MEM8(win - 7));
 }
 
-/* 2: something to choose; 1: only an element as large as the screen (the
- * title picture, any key to go on); 0: nothing. */
+/* 2: something to choose, or a page to read with a bar of prompts (the
+ * driving controller's picture: nothing on it can be chosen, and its
+ * "~B Back" is what leaves it -- a prompt's text begins with '~', in the
+ * lower part); 1: only an element as large as the screen (the title
+ * picture, any key to go on); 0: nothing (the logos, a loading screen). */
 static int menu_choosable(int i)
 {
-    uint32_t menu = MEM32(MENU_WINDOW(i) + 0x1BC), e;
-    int n, found = 0;
+    uint32_t menu = MEM32(MENU_WINDOW(i) + 0x1BC), e, s;
+    int n, found = 0, prompts = 0;
 
     if (!menu || !(e = MEM32(menu + 0x94)))
         return 0;
     e -= MEM32(menu + 0xA0) * 4;
     for (n = 0; e && n < 512; e = MEM32(e), n++) {
         int w = (int16_t)MEM16(e + 0x74), h = (int16_t)MEM16(e + 0x76);
+        if (MEM8(e + 0x7B) == 5 && (MEM8(e + 0x7A) == 0 || MEM8(e + 0x7A) == 2)
+                && (int16_t)MEM16(e + 0x72) >= 300 && (s = MEM32(e + 0xBC)) != 0 && MEM8(s) == '~')
+            prompts = 1;
         if (MEM8(e + 0x7A) || MEM8(e + 0x7B) == 0x0D || w <= 0 || h <= 0)
             continue;
         if (w < 600 || h < 440)
             return 2;
         found = 1;
     }
-    return found;
+    return found ? found : prompts ? 2 : 0;
 }
 
 /* The pointer shows once the mouse moves over a menu that has something to
@@ -828,21 +919,27 @@ static uint8_t menu_prompt_at(uint32_t win, int x, int y)
 }
 
 static int s_menu_accept;   /* a click that began on the chosen row, held */
+static int s_pause_edit;    /* the pause menu's Controls edited (pause_frame) */
+static int s_pclick, s_pclick_x, s_pclick_y;   /* there: a click, read by pause_frame */
+static uint8_t s_pclick_prompt;                /* there: the prompt clicked */
 static uint8_t s_menu_prompt;   /* the command of the prompt clicked, held */
 
 /* Widescreen (enhanced, RECOMP_DISPLAY_ASPECT): the back end squeezes what is
  * drawn over the world to 4:3 widths by this factor. */
 void nf_backend_menu_box(int on, int x0, int y0, int x1, int y1);   /* nv2a_d3d11_backend.c */
 
+static float s_display_sq = -1.0f, s_display_as = -1.0f;   /* -1: from the variable again */
+
 static float display_squeeze(void)
 {
-    static float sq = -1.0f;
+    float sq = s_display_sq;
     if (sq < 0.0f) {
         const char *e = getenv("RECOMP_DISPLAY_ASPECT");
         float a = 0.0f, b = 0.0f;
         sq = 1.0f;
         if (e && sscanf(e, "%f:%f", &a, &b) == 2 && a > 0.0f && b > 0.0f && a / b > 4.0f / 3.0f + 0.01f)
             sq = (4.0f / 3.0f) / (a / b);
+        s_display_sq = sq;
     }
     return sq;
 }
@@ -851,7 +948,7 @@ static float display_squeeze(void)
  * the picture, else 0. */
 static float display_ultrawide(void)
 {
-    static float as = -1.0f;
+    float as = s_display_as;
     if (as < 0.0f) {
         const char *e = getenv("RECOMP_DISPLAY_ASPECT");
         float a = 0.0f, b = 0.0f;
@@ -859,6 +956,7 @@ static float display_ultrawide(void)
         if (e && sscanf(e, "%f:%f", &a, &b) == 2 && a > 0.0f && b > 0.0f
                 && a / b > 16.0f / 9.0f + 0.01f)
             as = a / b;
+        s_display_as = as;
     }
     return as;
 }
@@ -888,6 +986,61 @@ void sub_00025190(void)
     k = display_ultrawide() / (16.0f / 9.0f);
     MEMF(cam + 0x100) = v * k;
     MEMF(cam + 0xEC) = MEMF(cam + 0xEC) / k;
+}
+
+/* Aspect Ratio or Resolution changed on the settings page (enhanced), after
+ * nf_settings_apply set the variables anew: the game's widescreen setting as
+ * its own option sets it (sub_00081DD0: 0x1DF9E8 and 0x1F6610, then each
+ * camera's projection again), each camera at the field of view it has
+ * (+0x104, which sub_00025190 keeps); the back end makes its surfaces again
+ * at its next flip. */
+void nf_backend_display_changed(void);   /* nv2a_d3d11_backend.c */
+static uint32_t guest_call(void (*fn)(void), int n, const uint32_t *args);
+
+void xbox_FramebufferWindowShowOutline(float aspect, uint32_t ms);   /* xboxrecomp video_player.h */
+
+static void display_changed(void)
+{
+    const char *e = getenv("RECOMP_DISPLAY_ASPECT");
+    uint32_t i, cam, wide = e && *e ? 1 : 0;
+
+    s_display_sq = s_display_as = -1.0f;
+    MEM32(0x1DF9E8) = wide;
+    MEM32(0x1F6610) = wide;
+    for (i = 0; i < 9; i++)
+        if ((cam = MEM32(0x1F661C + i * 4)) != 0 && MEM32(cam + 0x104)) {
+            uint32_t a[2] = { i, MEM32(cam + 0x104) };
+            guest_call(sub_00025190, 2, a);
+        }
+    nf_backend_display_changed();
+}
+
+/* Refresh Rate changed on the settings page (enhanced, a European disc;
+ * nf_settings_apply set NF_PAL60 anew): the game's rate as the game sets it
+ * at the start (sub_000DD1D0: the standard's byte 0x2C5760, then
+ * sub_0006B040 with 50 or 60) and the vblanks at that rate. Only while a
+ * front-end menu is open: a mission may have worked things out from the rate
+ * as it loaded, so one in play keeps its own until it is left. Each frame;
+ * the movies' folder follows the byte by itself. */
+extern void sub_0006B040(void);
+void xbox_VblankSetHz(uint32_t hz);       /* xboxrecomp kernel.h */
+static int s_refresh_pending;
+static int menu_frontend_open(void);
+
+static void refresh_frame(void)
+{
+    int hz;
+
+    if (!s_refresh_pending || !menu_frontend_open())
+        return;
+    s_refresh_pending = 0;
+    hz = getenv("NF_PAL60") ? 60 : 50;
+    MEM8(0x2C5760) = hz == 60;
+    {
+        uint32_t a[2] = { (uint32_t)hz, (uint32_t)hz };
+        guest_call(sub_0006B040, 2, a);
+    }
+    xbox_VblankSetHz((uint32_t)hz);
 }
 
 /* 60 Hz on a European disc (enhanced, nightfire.ini RefreshRate = 60:
@@ -983,6 +1136,18 @@ static void menu_pointer(void)
     was = down;
     if (!inside)
         return;
+    if (s_pause_edit) {                     /* the pause menu's keys: its own rows, pause_frame */
+        uint8_t p = menu_prompt_at(MENU_WINDOW(0), x, y);
+        s_menu_accept = s_menu_prompt = 0;
+        if (press && p) {
+            s_pclick_prompt = p;
+        } else if (press) {
+            s_pclick = 1;
+            s_pclick_x = x;
+            s_pclick_y = y;
+        }
+        return;
+    }
     for (i = 0; i < 5; i++) {
         uint32_t win = MENU_WINDOW(i), cur;
         MenuRow row[24];
@@ -1160,15 +1325,2015 @@ static int menu_frontend_open(void)
     return 0;
 }
 
-void sub_000DE720(void)
+/* The main menu's own buttons for the PC (enhanced): the console's main menu
+ * has NightFire, Multiplayer and Codenames; on a PC the settings are reached
+ * and the game is left from it, so Settings and Quit follow Codenames. The
+ * frontend builds each menu from its layout file (sub_00093960) by sending
+ * its window message 0x42 with an element's definition (sub_00092C40; the
+ * definition's +0x00 id, +0x14 class, +0x18..+0x1E x, y, w, h, +0x21 type,
+ * 1 a button). The main menu's buttons are 0x10000002..0x10000004 at x 167,
+ * y 262/294/326, 306 x 28; its description of the chosen button (type 200,
+ * 0x10000225) sits below them at y 357. Two buttons more are made the same
+ * way, from Codenames' definition with ids of their own; the five stand 25
+ * apart from y 234, and the description stays above the menu's golden rim
+ * (y about 409 in the middle) as the game has it. A button's label is the
+ * text element inside it (+0x94). An id the title does not know reaches no
+ * handler of its own (sub_0008E320), where these buttons' events are
+ * answered below. */
+#define MAIN_BTN_Y    234        /* the five buttons */
+#define MAIN_BTN_STEP 25
+#define MAIN_DESC_Y   359        /* their description, above the rim as the game's */
+#define NF_SET_ID  0x1000F002u   /* Settings */
+#define NF_QUIT_ID 0x1000F001u
+#define NF_QUIT_STRING 0x391u     /* the game's own "Quit" */
+#define NF_ROW_ID  0x1000F010u   /* the settings page's rows, + row */
+#define NF_ROWS    9             /* the settings and Controls, or the keys' page and eight keys */
+#define NF_ROW_Y(r) (104 + 28 * (r))
+#define NF_MAIN_MENU 0x40000002u
+#define NF_AO_MENU   0x4000002Du /* Advanced Options */
+#define NF_EDIT_BOND 0x4000001Du
+
+extern void sub_00092C40_gen(void);
+extern void sub_00090590(void);
+extern void sub_00072A90(void);
+extern void sub_00072820(void);
+extern void sub_00072630(void);
+uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);   /* kernel: guest memory */
+
+/* A call into the title: cdecl, args[0] first; registers kept. */
+static uint32_t guest_call(void (*fn)(void), int n, const uint32_t *args)
+{
+    uint32_t sp = g_esp, eax = g_eax, ecx = g_ecx, edx = g_edx, r;
+    int i;
+
+    g_esp -= 4 * (uint32_t)(n + 1);
+    for (i = 0; i < n; i++)
+        MEM32(g_esp + 4 + 4 * i) = args[i];
+    MEM32(g_esp) = 0x00092C40;              /* a return address inside the frontend */
+    fn();
+    r = g_eax;
+    g_esp = sp;
+    g_eax = eax;
+    g_ecx = ecx;
+    g_edx = edx;
+    return r;
+}
+
+/* Our texts in guest memory, one slot each (the title keeps the pointer of
+ * a text it shows, so a slot is only rewritten with that text's new value). */
+#define GSTR_SLOTS 72
+#define GSTR_SIZE  160
+static uint32_t gstr(int slot, const char *s)
+{
+    static uint32_t base;
+    uint32_t a;
+    int k;
+
+    if (!base)
+        base = xbox_HeapAlloc(GSTR_SLOTS * GSTR_SIZE, 16);
+    if (!base || slot < 0 || slot >= GSTR_SLOTS)
+        return 0x160D8C;                    /* the title's " " */
+    a = base + (uint32_t)slot * GSTR_SIZE;
+    for (k = 0; k < GSTR_SIZE - 1 && s[k]; k++)
+        MEM8(a + k) = (uint8_t)s[k];
+    MEM8(a + k) = 0;
+    return a;
+}
+enum { GS_SETTINGS, GS_TITLE, GS_DESC, GS_LABEL0, GS_VALUE0 = GS_LABEL0 + 16, GS_PAD = GS_VALUE0 + 16,
+       GS_PAD_ROW0, GS_PAD_DESC = GS_PAD_ROW0 + 16, GS_PROMPT, GS_PAUSE0, GS_PAUSE_PROMPT = GS_PAUSE0 + 16 };
+
+/* A text element's text: its message 0x18 (sub_00090590(text, 0x18,
+ * string, id): a string, else the id's), measured and laid out as the
+ * game's own. */
+static void set_text(uint32_t text, uint32_t str, uint32_t id)
+{
+    uint32_t a[4] = { text, 0x18, str, id };
+    guest_call(sub_00090590, 4, a);
+}
+
+/* The description line of window 0's menu (sub_00072820(window index, id,
+ * 0x18, text, 0), the call the title sets it with). */
+
+static void set_desc(uint32_t str)
+{
+    uint32_t a[5] = { 0, 0x10000225, 0x18, str, 0 };
+
+    if (s_pause_edit)                       /* the pause menu has no description line */
+        return;
+    guest_call(sub_00072820, 5, a);
+}
+
+static uint32_t menu_first(uint32_t menu)
+{
+    uint32_t e;
+
+    if (!menu || !(e = MEM32(menu + 0x94)))
+        return 0;
+    return e - MEM32(menu + 0xA0) * 4;
+}
+
+static uint32_t menu_find(uint32_t menu, uint32_t id, unsigned type)
+{
+    uint32_t e;
+    int k;
+
+    for (e = menu_first(menu), k = 0; e && k < 512; e = MEM32(e), k++)
+        if (MEM32(e + 0x18) == id && MEM8(e + 0x7B) == type)
+            return e;
+    return 0;
+}
+
+/* Sends a definition (a copy of def with its id and position changed) to the
+ * window, which makes the element in the menu being built. */
+static uint32_t make_element(uint32_t win, uint32_t def, uint32_t a3, uint32_t id, int x, int y)
+{
+    uint32_t sp = g_esp, d, args[4];
+    int k;
+
+    g_esp -= 0x40;
+    d = g_esp;
+    for (k = 0; k < 0x40; k += 4)
+        MEM32(d + k) = MEM32(def + k);
+    MEM32(d) = id;
+    MEM16(d + 0x18) = (uint16_t)x;
+    MEM16(d + 0x1A) = (uint16_t)y;
+    args[0] = win;
+    args[1] = 0x42;
+    args[2] = d;
+    args[3] = a3;
+    guest_call(sub_00092C40_gen, 4, args);
+    g_esp = sp;
+    return menu_find(MEM32(win + 0x1BC), id, MEM8(def + 0x21));
+}
+
+/* ---- The main menu's Settings and Quit -------------------------------- */
+
+static uint32_t s_main_menu;                /* the main menu (its element list) */
+static uint32_t s_main_btn[2];              /* Settings, Quit */
+
+/* A button's label: its text element's message 0x18, +0x7C..+0x93 cleared
+ * as the other buttons have them, and the look of a button's label that is
+ * not highlighted, which the title gives its own buttons once their menu is
+ * up: style words at +0x128, colours at +0x148/+0x14C and +0x190/+0x194,
+ * the font at +0x158 (the menu's large one, 9, against plain text's 0x1F),
+ * +0x154 pointing at its own style. Run when the button is made and again
+ * whenever its label is back to plain text (the title restyles it, as its
+ * own, when it is chosen and left). Only a plain label is restyled: copying
+ * while Codenames was highlighted gave the button the highlight too. */
+static const int k_btn_look[] = { 0x128, 0x12C, 0x148, 0x14C, 0x158, 0x190, 0x194 };
+
+static int same_look(uint32_t a, uint32_t b)
+{
+    size_t k;
+
+    for (k = 0; k < sizeof k_btn_look / sizeof k_btn_look[0]; k++)
+        if (MEM32(a + k_btn_look[k]) != MEM32(b + k_btn_look[k]))
+            return 0;
+    return 1;
+}
+
+/* The button whose look ours take: Codenames, unless it is the one
+ * highlighted (its look differs from both others'), then Multiplayer -- of
+ * the three at most one is highlighted. */
+static uint32_t btn_model(void)
+{
+    uint32_t c = menu_find(s_main_menu, 0x10000004, 1), m = menu_find(s_main_menu, 0x10000003, 1),
+             n = menu_find(s_main_menu, 0x10000002, 1);
+
+    if (!c)
+        return 0;
+    if (m && n && !same_look(c, m) && !same_look(c, n))
+        return m;
+    return c;
+}
+
+static void btn_label(int i)
+{
+    uint32_t el = s_main_btn[i], model;
+    size_t k;
+
+    if (!el)
+        return;
+    for (k = 0x7C; k < 0x94; k += 4)
+        MEM32(el + k) = 0;
+    model = btn_model();
+    if (model) {
+        for (k = 0; k < sizeof k_btn_look / sizeof k_btn_look[0]; k++)
+            MEM32(el + k_btn_look[k]) = MEM32(model + k_btn_look[k]);
+        MEM32(el + 0x154) = el + 0x128;
+    }
+    if (i == 0)
+        set_text(el + 0x94, gstr(GS_SETTINGS, "Settings"), 0);
+    else
+        set_text(el + 0x94, 0, NF_QUIT_STRING);
+}
+
+static void main_buttons_frame(void)
+{
+    uint32_t model;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        uint32_t el = s_main_btn[i];
+        if (!el || MEM32(el + 0x18) != (i ? NF_QUIT_ID : NF_SET_ID) || MEM32(el + 0x158) != 0x1F)
+            continue;
+        model = btn_model();
+        if (model && MEM32(model + 0x158) != 0x1F)
+            btn_label(i);
+    }
+}
+
+/* ---- The settings page -------------------------------------------------
+ * The layout file has no page of ours and menus come only from it, so the
+ * settings use Advanced Options' page (0x4000002D: a title, rows of a name
+ * at x 54 and a value chooser at x 348, 32 apart from y 104, a description,
+ * the button bar). Its rows get nine more, 28 apart, made from its own
+ * definitions, hidden (+0x7A 5, as the pause menu hides its other tabs'
+ * panels). Opened from Settings, the page shows ours and hides its own and
+ * its title says Settings; leaving it then goes back to the main menu. The
+ * last row, Controls, gives the same rows the keys (Controls, back with Esc
+ * or B). Opened from Edit
+ * BOND it is the console's page. A value chooser turns by itself
+ * (sub_00072630(el, 0x2E, index, 0) sets, 0x40 reads); ours have one value,
+ * the text of which is the setting's (nf_settings.c), and a turn is read
+ * from the menu commands left and right (0x1C, 0x1D) of that frame. */
+static const uint32_t k_ao_rows[] = { 0x1000011A, 0x1000011B, 0x10000124, 0x10000125,
+                                      0x10000126, 0x100001CB, 0x10000226, 0x1000023B };
+static uint32_t s_ao_menu, s_ao_label_def[0x10], s_ao_chooser_def[0x10];
+static uint32_t s_ao_title, s_ao_title_str, s_ao_title_id;
+static uint32_t s_ao_prompt, s_ao_prompt_str, s_ao_prompt_id;   /* the bar of prompts */
+static const char *s_prompt_now;    /* ours on it, NULL for the page's own */
+static int s_settings_mode, s_settings_shown, s_focus_row = -1;   /* mode: 1 settings, 2 controls */
+static int s_nav_hold;                  /* up or down held over a jump end to end, kept from the menu */
+
+static int is_ao_row(uint32_t id)
+{
+    size_t k;
+
+    for (k = 0; k < sizeof k_ao_rows / sizeof k_ao_rows[0]; k++)
+        if (k_ao_rows[k] == id)
+            return 1;
+    return 0;
+}
+
+static int our_row(uint32_t id)
+{
+    return id >= NF_ROW_ID && id < NF_ROW_ID + NF_ROWS ? (int)(id - NF_ROW_ID) : -1;
+}
+
+/* ---- What the rows say --------------------------------------------------
+ * Settings: nf_settings.c's rows, then Controls. Controls (the same rows):
+ * which keys (on foot, driving), then eight of the page's actions, scrolled
+ * through, each with its keys (nf_keys.c, mkb.ini) -- on foot then the
+ * mouse's sensitivity and its Y axis ([*]). A row's keys show the one chosen
+ * by left and right in brackets: Enter listens for a new key there (the
+ * toolkit's mkb_capture_key, the first key pressed), Delete takes it away,
+ * Esc stops listening. mkb.ini is written and read again at once
+ * (mkb_reload), so a key works from the next poll on. */
+void mkb_capture_start(int on);                     /* xboxrecomp mkb_input.h */
+void mkb_reload(void);
+int mkb_capture_key(void);
+#define MKB_CAPTURE_WHEEL_UP   0x100
+#define MKB_CAPTURE_WHEEL_DOWN 0x101
+#define KEYS_SHOWN (NF_ROWS - 1)
+
+static int s_key_page, s_key_top, s_key_slot, s_key_listen, s_key_quiet, s_sens = 20, s_invert;
+static long s_key_listen_tick;
+/* Controls of the controller instead (the Settings row's other value): the
+ * layout Custom's buttons (nf_pad.c, pad.ini), its first row the sticks. */
+static int s_controls_pad;
+
+static int pad_page(void)
+{
+    return s_settings_mode == 2 && s_controls_pad;
+}
+
+/* A button newly down on any pad (sub_000E7F90(port): its bits), as a
+ * button of nf_pad.c; -2 for Start (stops listening), -1 for none. With
+ * start set it only notes what is held, so the A that opened it is no new
+ * one. */
+extern void sub_000E7F90(void);
+
+static int pad_capture(int start)
+{
+    static unsigned prev[4];
+    uint32_t port;
+    int found = -1;
+
+    for (port = 0; port < 4; port++) {
+        uint32_t pt = port;
+        unsigned bits = guest_call(sub_000E7F90, 1, &pt), now = bits & ~prev[port], b;
+        prev[port] = bits;
+        for (b = 0; b < 32 && !start && found == -1; b++)
+            if (now & (1u << b))
+                found = b == 4 ? -2 : nf_pad_button_of_bit(b);
+    }
+    return found;
+}
+
+static const char *mkb_path(void)
+{
+    const char *p = getenv("RECOMP_MKB_INI");
+    return p && *p ? p : "mkb.ini";
+}
+
+static void keys_load(void)
+{
+    char *t = nf_keys_file_read(mkb_path()), v[32];
+
+    nf_keys_parse(t ? t : "", -1);
+    v[0] = 0;
+    if (t)
+        nf_keys_all_get(t, "sensitivity", v, sizeof v);
+    s_sens = (int)(atof(v[0] ? v : "2") * 10.0 + 0.5);
+    v[0] = 0;
+    if (t)
+        nf_keys_all_get(t, "invert_y", v, sizeof v);
+    s_invert = atoi(v) != 0;
+    free(t);
+}
+
+/* Keys: the page's lines merged in; else one [*] value. */
+static void keys_save(const char *name, const char *val)
+{
+    char *in = nf_keys_file_read(mkb_path()), *out;
+
+    if (!in)
+        return;
+    out = name ? nf_keys_all_put(in, name, val) : nf_keys_merge(in);
+    if (!nf_keys_file_write(mkb_path(), out))
+        fprintf(stderr, "  [NF] could not write %s\n", mkb_path());
+    else
+        mkb_reload();                       /* in use from the next poll */
+    free(in);
+    free(out);
+}
+
+static int key_items(void)
+{
+    if (pad_page())                         /* on foot the sticks first */
+        return nf_pad_rows(s_key_page) + (s_key_page ? 0 : 1);
+    return nf_keys_rows(s_key_page) + (s_key_page == 0 ? 2 : 0);
+}
+
+/* The page's action of a row, -1 for the first row (which keys). */
+static int key_item(int row)
+{
+    return row >= 1 ? s_key_top + row - 1 : -1;
+}
+
+/* The controller page's action of a row: on foot -1 for the sticks; -2 for
+ * the first row (which buttons). */
+static int pad_act(int row)
+{
+    return row < 1 ? -2 : key_item(row) - (s_key_page ? 0 : 1);
+}
+
+static int is_key_row(int row)
+{
+    int i = key_item(row);
+    if (s_settings_mode == 2 && s_controls_pad)
+        return pad_act(row) >= 0 && pad_act(row) < nf_pad_rows(s_key_page);
+    return s_settings_mode == 2 && i >= 0 && i < nf_keys_rows(s_key_page);
+}
+
+/* A row of the controller's buttons: its buttons, the chosen one in brackets. */
+static const char *pad_value_text(int row)
+{
+    static char t[160];
+    int i = pad_act(row), s, c;
+    size_t at = 0;
+
+    if (row == 0)
+        return nf_keys_page_name(s_key_page);
+    if (i == -1)
+        return nf_pad_sticks_label(nf_pad_sticks());
+    if (i < 0 || i >= nf_pad_rows(s_key_page))
+        return " ";
+    if (s_key_listen && row == s_focus_row)
+        return "Press a button";
+    for (c = 0; c < NF_PAD_SLOTS && nf_pad_pget(s_key_page, i, c) >= 0; c++)
+        ;
+    t[0] = 0;
+    for (s = 0; s < c || (row == s_focus_row && s == s_key_slot); s++) {
+        const NfPadButton *b = nf_pad_button(nf_pad_pget(s_key_page, i, s));
+        int sel = row == s_focus_row && s == s_key_slot;
+        at += (size_t)snprintf(t + at, sizeof t - at, "%s%s%s%s", s ? "  " : "", sel ? "[" : "",
+                               b ? b->label : " ", sel ? "]" : "");
+        if (at >= sizeof t)
+            break;
+    }
+    return t[0] ? t : "-";
+}
+
+static const char *row_label_text(int row)
+{
+    int i = key_item(row), n = nf_keys_rows(s_key_page);
+
+    if (s_settings_mode != 2)
+        return row < nf_settings_rows() ? nf_settings_label(row) : "Controls";
+    if (s_controls_pad) {
+        const char *l = nf_pad_label(s_key_page, pad_act(row));
+        return row == 0 ? "Buttons for" : pad_act(row) == -1 ? "Sticks" : l ? l : " ";
+    }
+    if (row == 0)
+        return "Keys for";
+    if (i < n)
+        return nf_keys_row(s_key_page, i)->label;
+    return i == n ? "Mouse sensitivity" : i == n + 1 ? "Invert mouse" : " ";
+}
+
+static const char *row_value_text(int row)
+{
+    static char t[160];
+    int i = key_item(row), n = nf_keys_rows(s_key_page), s, c;
+    size_t at = 0;
+
+    if (s_settings_mode != 2)
+        return row < nf_settings_rows() ? nf_settings_value(row) : s_controls_pad ? "Controller" : "Mouse and keyboard";
+    if (s_controls_pad)
+        return pad_value_text(row);
+    if (row == 0)
+        return nf_keys_page_name(s_key_page);
+    if (i == n) {
+        snprintf(t, sizeof t, "%d.%d", s_sens / 10, s_sens % 10);
+        return t;
+    }
+    if (i == n + 1)
+        return s_invert ? "On" : "Off";
+    if (i > n)
+        return " ";
+    if (s_key_listen && row == s_focus_row)
+        return "Press a key";
+    c = nf_keys_count(s_key_page, i);
+    t[0] = 0;
+    for (s = 0; s < c || (row == s_focus_row && s == s_key_slot); s++) {
+        char k[48];
+        int sel = row == s_focus_row && s == s_key_slot;
+        nf_keys_label(nf_keys_get(s_key_page, i, s), k, sizeof k);
+        at += (size_t)snprintf(t + at, sizeof t - at, "%s%s%s%s", s ? "  " : "", sel ? "[" : "",
+                               k[0] ? k : " ", sel ? "]" : "");
+        if (at >= sizeof t)
+            break;
+    }
+    return t[0] ? t : "-";
+}
+
+/* What a change of Aspect Ratio or Resolution did, in the row's description
+ * for a few seconds (the menus stay 4:3, so the picture shows little of it). */
+static char s_notice[96];
+static int s_notice_row = -1;
+static long s_notice_until;
+
+static long now_ms(void)
+{
+    return (long)(clock() * 1000 / CLOCKS_PER_SEC);
+}
+
+static const char *row_desc_text(int row)
+{
+    int i = key_item(row), n = nf_keys_rows(s_key_page);
+
+    if (s_settings_mode == 1 && row == s_notice_row && now_ms() - s_notice_until < 0)
+        return s_notice;
+    if (s_settings_mode != 2)
+        return row < nf_settings_rows() ? nf_settings_desc(row)
+               : s_controls_pad ? "Your own button layout. A change here makes it the layout in use."
+                                : "Mouse and keyboard, on foot and driving.";
+    if (s_controls_pad) {
+        if (row == 0)
+            return "Switch between on-foot and driving controls.";
+        if (pad_act(row) == -1)
+            return "Custom keeps the sticks of this layout.";
+        return " ";                         /* a button's row: the bar of prompts says it */
+    }
+    if (row == 0)
+        return "Switch between on-foot and driving controls.";
+    if (i == n)
+        return "How far the view turns with the mouse.";
+    if (i == n + 1)
+        return "Moving the mouse forward looks down.";
+    return " ";                             /* a key's row: the bar of prompts says it */
+}
+
+/* A message to one element (sub_00072630(el, msg, a, b), by its type). */
+static uint32_t el_msg(uint32_t el, uint32_t msg, uint32_t a, uint32_t b)
+{
+    uint32_t args[4] = { el, msg, a, b };
+    return guest_call(sub_00072630, 4, args);
+}
+
+/* A row's chooser holds one value, the setting's: its list emptied (0x17),
+ * the text added (0x10) and chosen (0x1E), as Advanced Options fills its
+ * own (sub_0008D0F0, on the page's event 0x4C, its opening: the chooser has
+ * no list before it, and reads garbage once chosen without one). */
+static void row_value_el(uint32_t el, int row)
+{
+    el_msg(el, 0x17, 0, 0);
+    el_msg(el, 0x10, gstr(GS_VALUE0 + row, row_value_text(row)), 0);
+    el_msg(el, 0x1E, 0, 0);
+}
+
+static void pause_row_draw(int row);
+
+static void row_value(int row)
+{
+    uint32_t el;
+
+    if (s_pause_edit) {                     /* in a mission the title's menus are gone */
+        pause_row_draw(row);
+        return;
+    }
+    el = menu_find(s_ao_menu, NF_ROW_ID + (uint32_t)row, 9);
+    if (el)
+        row_value_el(el, row);
+}
+
+static void settings_rows_make(uint32_t win, uint32_t a3)
+{
+    uint32_t sp = g_esp, ld, cd, el;
+    int r, k;
+
+    g_esp -= 0x80;                          /* the two definitions on the guest stack */
+    ld = g_esp;
+    cd = g_esp + 0x40;
+    for (k = 0; k < 0x10; k++) {
+        MEM32(ld + 4 * k) = s_ao_label_def[k];
+        MEM32(cd + 4 * k) = s_ao_chooser_def[k];
+    }
+    for (r = 0; r < NF_ROWS; r++) {
+        el = make_element(win, ld, a3, NF_ROW_ID + (uint32_t)r, 54, NF_ROW_Y(r));
+        if (el) {                           /* +0x7C..+0x93 cleared as the page's own names have them */
+            for (k = 0x7C; k < 0x94; k += 4)
+                MEM32(el + (uint32_t)k) = 0;
+            set_text(el, gstr(GS_LABEL0 + r, row_label_text(r)), 0);
+        }
+        el = make_element(win, cd, a3, NF_ROW_ID + (uint32_t)r, 348, NF_ROW_Y(r));
+        if (el)                             /* its value list (+0x7C...), empty as the page's own */
+            for (k = 0x7C; k < 0x94; k += 4)
+                MEM32(el + (uint32_t)k) = 0;
+    }
+    g_esp = sp;
+}
+
+/* Hides the rows the page does not show: the page's own in the settings
+ * (ours 1), ours on Advanced Options (ours 0). +0x7A is an element's state
+ * in the menus' transitions: 4 coming in, 0 or 2 shown (focusable or not),
+ * 5 going out, 1 hidden, as the pause menu keeps its other tabs. The title
+ * sets every element of a page coming in to 4 and those of a page going out
+ * itself, so only a row coming in or shown is hidden here, and nothing is
+ * shown again: the next opening does that. */
+static void rows_hide(int ours)
+{
+    uint32_t e;
+    int k;
+
+    for (e = menu_first(s_ao_menu), k = 0; e && k < 512; e = MEM32(e), k++) {
+        uint32_t id = MEM32(e + 0x18);
+        uint8_t st = MEM8(e + 0x7A);
+        if ((ours ? is_ao_row(id) : our_row(id) >= 0) && (st == 0 || st == 2 || st == 4))
+            MEM8(e + 0x7A) = 1;
+    }
+}
+
+/* The rows of the way the page opens, hidden by the other way: coming in
+ * again (4), as the title brings in the page's elements. Its opening turns
+ * 4 into shown (0, 2) and a hidden 1 into 5, hidden as well, and leaves 5 as
+ * it is; with none of the page's rows to be chosen it would search for one
+ * without end. */
+static void rows_show(int ours)
+{
+    uint32_t e;
+    int k;
+
+    for (e = menu_first(s_ao_menu), k = 0; e && k < 512; e = MEM32(e), k++) {
+        uint32_t id = MEM32(e + 0x18);
+        uint8_t st = MEM8(e + 0x7A);
+        if ((ours ? our_row(id) >= 0 : is_ao_row(id)) && (st == 1 || st == 5))
+            MEM8(e + 0x7A) = 4;
+    }
+}
+
+/* Our name's look: that of the page's own names (a text element: style
+ * words +0x94/+0x98, colours +0xB4/+0xB8 and +0xFC/+0x100, the font +0xC4,
+ * +0xC0 pointing at its own style, +0x7C..+0x93 cleared), then laid out
+ * again. Made from a definition in the menu's file, a name gets it from the
+ * title once the page is up; ours, made later, keep plain text (font 7). The
+ * model is a name of the page whose look another shares (one may be
+ * highlighted). */
+static const int k_text_look[] = { 0x94, 0x98, 0xB4, 0xB8, 0xC4, 0xFC, 0x100 };
+
+static int text_same_look(uint32_t a, uint32_t b)
+{
+    size_t k;
+
+    for (k = 0; k < sizeof k_text_look / sizeof k_text_look[0]; k++)
+        if (MEM32(a + k_text_look[k]) != MEM32(b + k_text_look[k]))
+            return 0;
+    return 1;
+}
+
+static void label_look(uint32_t el, int row)
+{
+    uint32_t a = menu_find(s_ao_menu, 0x1000011B, 5), b = menu_find(s_ao_menu, 0x10000124, 5),
+             c = menu_find(s_ao_menu, 0x10000125, 5), model;
+    size_t k;
+
+    model = a && b && text_same_look(a, b) ? a : c ? c : a;
+    if (!model)
+        return;
+    for (k = 0x7C; k < 0x94; k += 4)
+        MEM32(el + k) = 0;
+    for (k = 0; k < sizeof k_text_look / sizeof k_text_look[0]; k++)
+        MEM32(el + k_text_look[k]) = MEM32(model + k_text_look[k]);
+    MEM32(el + 0xC0) = el + 0x94;
+    set_text(el, gstr(GS_LABEL0 + row, row_label_text(row)), 0);
+}
+
+/* The page's opening (its event 0x4C, after the page has filled its own):
+ * the rows of the other way are blanked, as the menu draws every row of the
+ * page whatever its state -- a name gets the title's blank (0x160D8C), a
+ * chooser one blank value. The page's own names are given back their texts
+ * when it opens as Advanced Options, by their string id (+0xF0): the game
+ * loads its strings again, and the pointer (+0xF4) of the last time is then
+ * somewhere in another one. Its choosers it fills itself each time. */
+static uint32_t s_ao_name_str[8], s_ao_name_id[8];
+
+/* A value's look: that of the page's own values (the chooser's text at
+ * +0x94, as a button's: k_btn_look, +0x154 pointing at its own style), its
+ * value then set again to be laid out in it. */
+static void value_look(uint32_t el, int row)
+{
+    uint32_t a = menu_find(s_ao_menu, 0x1000011B, 9), b = menu_find(s_ao_menu, 0x10000124, 9),
+             c = menu_find(s_ao_menu, 0x10000125, 9), model;
+    size_t k;
+
+    model = a && b && same_look(a, b) ? a : c ? c : a;
+    if (!model)
+        return;
+    for (k = 0; k < sizeof k_btn_look / sizeof k_btn_look[0]; k++)
+        MEM32(el + k_btn_look[k]) = MEM32(model + k_btn_look[k]);
+    MEM32(el + 0x154) = el + 0x128;
+    row_value_el(el, row);
+}
+
+static void page_fill(void)
 {
     size_t i;
-    int k, zoom;
+    int r;
+
+    rows_show(s_settings_mode);             /* before the page gives its first row the focus */
+    rows_hide(s_settings_mode);
+
+    for (i = 0; i < sizeof k_ao_rows / sizeof k_ao_rows[0]; i++) {
+        uint32_t name = menu_find(s_ao_menu, k_ao_rows[i], 5), ch = menu_find(s_ao_menu, k_ao_rows[i], 9);
+        if (s_settings_mode) {
+            if (name && !s_ao_name_str[i] && MEM32(name + 0xF4) != 0x160D8C) {
+                s_ao_name_str[i] = MEM32(name + 0xF4);
+                s_ao_name_id[i] = MEM32(name + 0xF0);
+            }
+            if (name)
+                set_text(name, 0x160D8C, 0);
+            if (ch) {
+                el_msg(ch, 0x17, 0, 0);
+                el_msg(ch, 0x10, 0x160D8C, 0);
+                el_msg(ch, 0x1E, 0, 0);
+            }
+        } else if (name && s_ao_name_str[i]) {
+            set_text(name, s_ao_name_id[i] ? 0 : s_ao_name_str[i], s_ao_name_id[i]);
+        }
+    }
+    for (r = 0; r < NF_ROWS; r++) {
+        uint32_t name = menu_find(s_ao_menu, NF_ROW_ID + (uint32_t)r, 5), ch = menu_find(s_ao_menu, NF_ROW_ID + (uint32_t)r, 9);
+        if (s_settings_mode) {
+            if (name)
+                label_look(name, r);
+            if (ch)
+                value_look(ch, r);
+        } else {
+            if (name)
+                set_text(name, 0x160D8C, 0);
+            if (ch) {
+                el_msg(ch, 0x17, 0, 0);
+                el_msg(ch, 0x10, 0x160D8C, 0);
+                el_msg(ch, 0x1E, 0, 0);
+            }
+        }
+    }
+}
+
+/* Every row's name and value again, and the chosen row's description: the
+ * page's other way, a turn of which keys, a scroll. */
+static void rows_refresh(void)
+{
+    int r;
+
+    if (s_pause_edit) {
+        for (r = 0; r < 8; r++)
+            pause_row_draw(r);
+        return;
+    }
+    for (r = 0; r < NF_ROWS; r++) {
+        uint32_t name = menu_find(s_ao_menu, NF_ROW_ID + (uint32_t)r, 5);
+        if (name)
+            set_text(name, gstr(GS_LABEL0 + r, row_label_text(r)), 0);
+        row_value(r);
+    }
+    if (s_focus_row >= 0)
+        set_desc(gstr(GS_DESC, row_desc_text(s_focus_row)));
+}
+
+static void title_text(void)
+{
+    if (s_ao_title)
+        set_text(s_ao_title, gstr(GS_TITLE, s_settings_mode != 2 ? "Settings" : s_controls_pad ? "Controller"
+                                                                                                : "Controls"), 0);
+}
+
+/* The chosen row: the window's pointer put in the middle of its value. */
+static void row_focus(int row)
+{
+    uint32_t win = MENU_WINDOW(0), cur = MEM32(win + 0x94), el = menu_find(s_ao_menu, NF_ROW_ID + (uint32_t)row, 9);
+
+    if (!cur || !el)
+        return;
+    MEM16(cur + 0x24) = (uint16_t)((int16_t)MEM16(s_ao_menu + 0x70) + (int16_t)MEM16(el + 0x70)
+                                   + (int16_t)MEM16(el + 0x74) / 2);
+    MEM16(cur + 0x26) = (uint16_t)((int16_t)MEM16(s_ao_menu + 0x72) + (int16_t)MEM16(el + 0x72)
+                                   + (int16_t)MEM16(el + 0x76) / 2);
+}
+
+/* Settings <-> Controls, on the same rows: their texts change, the title
+ * too, and the chosen row is the first of the keys or Controls. The toolkit
+ * reports keys all the time Controls is up (Delete), and listens for a new
+ * one after Enter. */
+/* A change on the Controller page: kept, and on foot Custom made the layout
+ * in use (sub_000DE720 puts every player on it from the next frame). */
+static void pad_edited(void)
+{
+    if (!s_key_page)                        /* driving's buttons are always in use */
+        nf_pad_set_active(1);
+    nf_pad_save();
+}
+
+static void controls_mode(int on)
+{
+    s_settings_mode = on ? 2 : 1;
+    s_key_listen = 0;
+    s_key_slot = 0;
+    if (on) {
+        keys_load();
+        s_key_page = s_key_top = 0;
+        if (s_controls_pad)
+            nf_pad_load();
+    }
+    mkb_capture_start(on);
+    title_text();
+    rows_refresh();
+    row_focus(on ? 0 : nf_settings_rows());
+}
+
+static int menu_cmd(int c)
+{
+    return MEMF(0x1FE6E4 + c * 4) > 0.5f;
+}
+
+/* The menu commands of this frame taken away (0x19 to 0x22: accept, the
+ * D-pad's, back, ...), so the page does not move under a key being bound. */
+static int menu_cmds_quiet(void)
+{
+    int c, any = 0;
+
+    for (c = 0x19; c <= 0x22; c++) {
+        any |= menu_cmd(c);
+        MEMF(0x1FE6E4 + c * 4) = 0.0f;
+    }
+    return any;
+}
+
+/* After a change of Aspect Ratio (row 0) or Resolution (row 1): what it is
+ * now, in the row's description; for the shape also its outline in the
+ * window, where the missions' picture reaches beside the 4:3 menus. */
+static void display_notice(int row)
+{
+    const char *e = getenv("RECOMP_DISPLAY_ASPECT");
+    float a = 0.0f, b = 0.0f;
+
+    if (row == 0) {
+        if (!(e && sscanf(e, "%f:%f", &a, &b) == 2 && a > 0.0f && b > 0.0f))
+            a = 4.0f, b = 3.0f;
+        xbox_FramebufferWindowShowOutline(a / b, 1500);
+        if (a / b > 4.0f / 3.0f + 0.01f)
+            snprintf(s_notice, sizeof s_notice, "Now %s. Menus stay 4:3, the missions fill the screen.",
+                     nf_settings_value(0));
+        else
+            snprintf(s_notice, sizeof s_notice, "Now 4:3.");
+    } else {
+        snprintf(s_notice, sizeof s_notice, "Now drawn at %s.", nf_settings_value(1));
+    }
+    s_notice_row = row;
+    s_notice_until = now_ms() + 3000;
+    set_desc(gstr(GS_DESC, s_notice));
+}
+
+/* A step left or right on a row. */
+static void row_step(int row, int dir)
+{
+    int i = key_item(row), n = nf_keys_rows(s_key_page);
+    char v[16];
+
+    if (s_settings_mode != 2) {
+        if (row > nf_settings_rows())
+            return;
+        if (row == nf_settings_rows()) {    /* Controls: of the keys or of the controller */
+            s_controls_pad ^= 1;
+            row_value(row);
+            set_desc(gstr(GS_DESC, row_desc_text(row)));
+            return;
+        }
+        nf_settings_step(row, dir);
+        nf_settings_apply(row);
+        if (row <= 1) {                     /* Aspect Ratio, Resolution */
+            display_changed();
+            display_notice(row);
+        }
+        if (row == 4) {                     /* Refresh Rate (European disc) */
+            const char *r = getenv("RECOMP_CONSOLE_REGION");
+            s_refresh_pending = r && (r[0] == 'p' || r[0] == 'P');
+            refresh_frame();
+        }
+        row_value(row);
+        if (row == 0)                       /* a new shape picks its own resolution */
+            row_value(1);
+    } else if (s_controls_pad) {
+        int a = pad_act(row);
+        if (row == 0) {                     /* on foot or driving */
+            s_key_page ^= 1;
+            s_key_top = s_key_slot = 0;
+            rows_refresh();
+            return;
+        } else if (a == -1) {
+            nf_pad_set_sticks((nf_pad_sticks() + dir + NF_PAD_STICKS) % NF_PAD_STICKS);
+            pad_edited();
+        } else if (a >= 0 && a < nf_pad_rows(s_key_page)) {
+            int last;
+            for (last = 0; last < NF_PAD_SLOTS - 1 && nf_pad_pget(s_key_page, a, last) >= 0; last++)
+                ;
+            s_key_slot += dir;
+            s_key_slot = s_key_slot < 0 ? 0 : s_key_slot > last ? last : s_key_slot;
+        }
+        row_value(row);
+    } else if (row == 0) {
+        s_key_page ^= 1;
+        s_key_top = s_key_slot = 0;
+        rows_refresh();
+    } else if (i < n) {
+        int last = nf_keys_count(s_key_page, i);
+        s_key_slot += dir;
+        if (last > NF_KEY_SLOTS - 1)
+            last = NF_KEY_SLOTS - 1;
+        s_key_slot = s_key_slot < 0 ? 0 : s_key_slot > last ? last : s_key_slot;
+        row_value(row);
+    } else if (i == n) {                    /* the launcher's slider: 0.5 to 10 */
+        s_sens = (s_sens + 2) / 5 * 5 + 5 * dir;
+        s_sens = s_sens < 5 ? 5 : s_sens > 100 ? 100 : s_sens;
+        snprintf(v, sizeof v, "%d.%d", s_sens / 10, s_sens % 10);
+        keys_save("sensitivity", v);
+        row_value(row);
+    } else if (i == n + 1) {
+        s_invert = !s_invert;
+        keys_save("invert_y", s_invert ? "1" : "0");
+        row_value(row);
+    }
+}
+
+/* Controls each frame: a key listened for, Delete, and the list scrolled
+ * when up or down would leave the rows shown. */
+/* A key or button listened for (k: the key mkb_capture_key gave): taken,
+ * Delete, or given up. 1 while listening (this frame's commands taken). */
+static int keys_listen_frame(int k)
+{
+    int i = key_item(s_focus_row);
+    long now = (long)(clock() * 1000 / CLOCKS_PER_SEC);
+
+    if (s_key_listen && s_controls_pad) {   /* a button for Custom */
+        int b = pad_capture(0);
+        menu_cmds_quiet();
+        if (k == 0x1B || b == -2 || (b == -1 && now - s_key_listen_tick > 8000)) {
+            s_key_listen = 0;
+        } else if (k == 0x2E) {
+            nf_pad_pset(s_key_page, pad_act(s_focus_row), s_key_slot, -1);
+            pad_edited();
+            s_key_listen = 0;
+        } else if (b >= 0) {
+            nf_pad_pset(s_key_page, pad_act(s_focus_row), s_key_slot, b);
+            pad_edited();
+            s_key_listen = 0;
+        }
+        if (!s_key_listen) {
+            s_key_quiet = 1;
+            row_value(s_focus_row);
+            set_desc(gstr(GS_DESC, row_desc_text(s_focus_row)));
+        }
+        return 1;
+    }
+    if (s_key_listen) {
+        menu_cmds_quiet();
+        if (k == 0x1B || (!k && now - s_key_listen_tick > 8000)) {   /* Esc, or no keyboard */
+            s_key_listen = 0;
+        } else if (k == 0x2E) {             /* Delete */
+            nf_keys_clear(s_key_page, i, s_key_slot);
+            keys_save(NULL, NULL);
+            s_key_listen = 0;
+        } else if (k) {
+            const char *tok = k == MKB_CAPTURE_WHEEL_UP ? "wheelup" : k == MKB_CAPTURE_WHEEL_DOWN ? "wheeldown"
+                                                                                                  : nf_keys_vk_token((unsigned)k);
+            if (tok && !nf_keys_reserved(tok)) {
+                s_key_slot = nf_keys_take(s_key_page, i, s_key_slot, tok);
+                keys_save(NULL, NULL);
+                s_key_listen = 0;
+            }
+        }
+        if (!s_key_listen) {
+            s_key_quiet = 1;
+            row_value(s_focus_row);
+            set_desc(gstr(GS_DESC, row_desc_text(s_focus_row)));
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Delete (k) or X on a row of keys or buttons: the chosen one taken away. */
+static void keys_delete(int k, int x_new)
+{
+    int i = key_item(s_focus_row);
+
+    if ((k == 0x2E || x_new) && is_key_row(s_focus_row) && s_controls_pad) {
+        nf_pad_pset(s_key_page, pad_act(s_focus_row), s_key_slot, -1);
+        pad_edited();
+        row_value(s_focus_row);
+    } else if ((k == 0x2E || x_new) && is_key_row(s_focus_row) && s_key_slot < nf_keys_count(s_key_page, i)) {
+        nf_keys_clear(s_key_page, i, s_key_slot);
+        keys_save(NULL, NULL);
+        row_value(s_focus_row);
+    }
+}
+
+static void keys_frame(void)
+{
+    static int held, prev;
+    static long next;
+    static int x_held;
+    int k = mkb_capture_key(), dir, x_down, x_new;
+    long now = (long)(clock() * 1000 / CLOCKS_PER_SEC);
+
+    if (keys_listen_frame(k))
+        return;
+    x_down = menu_cmd(0x21);                /* X on the pad (or its prompt clicked): as Delete */
+    x_new = x_down && !x_held;
+    x_held = x_down;
+    if (menu_cmd(0x22)) {                   /* back: to the settings, the page staying */
+        menu_cmds_quiet();
+        s_key_quiet = 1;
+        controls_mode(0);
+        return;
+    }
+    keys_delete(k, x_new);
+    dir = menu_cmd(0x1B) ? 1 : menu_cmd(0x1A) ? -1 : 0;
+    if (dir < 0 && s_focus_row == 0) {      /* the top: on a new press to the list's last row */
+        MEMF(0x1FE6E4 + 0x1A * 4) = 0.0f;
+        if (dir != prev) {
+            int last = key_items() < KEYS_SHOWN ? key_items() : KEYS_SHOWN;
+            s_nav_hold = 0x1A;
+            s_key_top = key_items() - last;
+            s_key_slot = 0;
+            rows_refresh();
+            row_focus(last);
+        }
+        prev = dir;
+        return;
+    }
+    if (dir > 0 && (s_focus_row == NF_ROWS - 1 || s_focus_row == key_items())
+            && s_key_top + KEYS_SHOWN >= key_items()) {   /* the end: on a new press to the top */
+        MEMF(0x1FE6E4 + 0x1B * 4) = 0.0f;
+        if (dir != prev) {
+            s_nav_hold = 0x1B;
+            s_key_top = s_key_slot = 0;
+            rows_refresh();
+            row_focus(0);
+        }
+        prev = dir;
+        return;
+    }
+    if ((dir > 0 && s_focus_row == NF_ROWS - 1 && s_key_top + KEYS_SHOWN < key_items())
+            || (dir < 0 && s_focus_row == 1 && s_key_top > 0)) {
+        /* A press scrolls once, held it goes on after a moment (also when
+         * the row was reached with it held). */
+        MEMF(0x1FE6E4 + (dir > 0 ? 0x1B : 0x1A) * 4) = 0.0f;
+        if (dir != prev || (held && now - next >= 0)) {
+            s_key_top += dir;
+            s_key_slot = 0;
+            rows_refresh();
+            next = now + (dir != prev ? 400 : 70);
+        } else if (!held) {
+            next = now + 300;
+        }
+        held = 1;
+    } else {
+        held = 0;
+    }
+    prev = dir;
+}
+
+/* Each frame: the page shows the rows of the way it was opened. */
+/* The bar of prompts on a row of keys or buttons: what Enter (A), the
+ * arrows, Delete (X) and Esc (B) do there, the page's own elsewhere. */
+static void prompt_bar(int show)
+{
+    const char *want = NULL;
+
+    if (!s_ao_prompt)
+        return;
+    if (show == 2 && is_key_row(s_focus_row))
+        want = s_key_listen ? (s_controls_pad ? "~S Cancel" : "~B Cancel")
+                            : "~A Change  ~V Scroll  ~H Select  ~X Remove  ~B Back";
+    if (want == s_prompt_now)
+        return;
+    s_prompt_now = want;
+    if (want)
+        set_text(s_ao_prompt, gstr(GS_PROMPT, want), 0);
+    else
+        set_text(s_ao_prompt, s_ao_prompt_id ? 0 : s_ao_prompt_str, s_ao_prompt_id);
+}
+
+static void settings_frame(void)
+{
+    uint32_t cur = MEM32(MENU_WINDOW(0) + 0x1BC), e;
+    int k, show;
+
+    if (s_pause_edit)                       /* the pause menu's Controls use the page's state */
+        return;
+
+    if (!s_ao_menu)
+        return;
+    if (cur != s_ao_menu) {
+        /* No menu, between two: the page is left only once another is up.
+         * Forgetting it here kept Settings for the page's next opening --
+         * the same menu comes up as a mission loads, and turned values. */
+        if (!cur)
+            return;
+        if (s_settings_shown) {             /* left: the next opening is Edit BOND's unless Settings says */
+            s_settings_mode = 0;
+            s_key_listen = s_key_quiet = 0;
+            mkb_capture_start(0);
+        }
+        s_settings_shown = 0;
+        s_focus_row = -1;
+        return;
+    }
+    show = s_settings_mode;
+    if (show && !s_settings_shown) {
+        s_ao_title = 0;
+        for (e = menu_first(s_ao_menu), k = 0; e && k < 512; e = MEM32(e), k++)
+            if (MEM32(e + 0x18) == 0x10000001 && MEM8(e + 0x7B) == 5 && (int16_t)MEM16(e + 0x72) == 40)
+                s_ao_title = e;
+        if (s_ao_title && !s_ao_title_str) {
+            s_ao_title_str = MEM32(s_ao_title + 0xF4);
+            s_ao_title_id = MEM32(s_ao_title + 0xF0);
+        }
+        s_ao_prompt = 0;
+        for (e = menu_first(s_ao_menu), k = 0; e && k < 512; e = MEM32(e), k++)
+            if (MEM8(e + 0x7B) == 5 && (int16_t)MEM16(e + 0x72) >= 380)
+                s_ao_prompt = e;
+        if (s_ao_prompt && !s_prompt_now) {
+            s_ao_prompt_str = MEM32(s_ao_prompt + 0xF4);
+            s_ao_prompt_id = MEM32(s_ao_prompt + 0xF0);
+        }
+        title_text();
+    } else if (!show && s_ao_title && s_ao_title_str && MEM32(s_ao_title + 0xF4) == gstr(GS_TITLE, "Settings")) {
+        set_text(s_ao_title, s_ao_title_id ? 0 : s_ao_title_str, s_ao_title_id);
+    }
+    if (!show)
+        prompt_bar(0);
+    if (s_notice_row >= 0 && now_ms() - s_notice_until >= 0) {   /* the notice is over */
+        if (show == 1 && s_focus_row == s_notice_row)
+            set_desc(gstr(GS_DESC, row_desc_text(s_focus_row)));
+        s_notice_row = -1;
+    }
+    s_settings_shown = 1;
+    /* After a jump from one end to the other: the press held is the menu's
+     * no more (from the row jumped to it would step one further). */
+    if (s_nav_hold && menu_cmd(s_nav_hold))
+        MEMF(0x1FE6E4 + s_nav_hold * 4) = 0.0f;
+    else
+        s_nav_hold = 0;
+    if (s_key_quiet && !s_key_listen)       /* until the key bound (or back) is let go */
+        s_key_quiet = menu_cmds_quiet();
+    else if (show == 2)
+        keys_frame();
+    if (show == 1) {                        /* up on the first row to Controls, down there to the first */
+        static int prev;
+        int dir = menu_cmd(0x1B) ? 1 : menu_cmd(0x1A) ? -1 : 0, to = -1;
+        if (dir < 0 && s_focus_row == 0)
+            to = nf_settings_rows();
+        else if (dir > 0 && s_focus_row == nf_settings_rows())
+            to = 0;
+        if (to >= 0) {
+            MEMF(0x1FE6E4 + (dir > 0 ? 0x1B : 0x1A) * 4) = 0.0f;
+            if (dir != prev) {
+                s_nav_hold = dir > 0 ? 0x1B : 0x1A;
+                row_focus(to);
+            }
+        }
+        prev = dir;
+    }
+    prompt_bar(show);
+    /* A turn of the chosen row: the menu commands left and right of this
+     * frame (keys, pad and the mouse on the arrows all give them), once per
+     * press. */
+    {
+        static int held;
+        int dir = menu_cmd(0x1D) ? 1 : menu_cmd(0x1C) ? -1 : 0;
+        if (show && dir && !held && s_focus_row >= 0)
+            row_step(s_focus_row, dir);
+        held = dir != 0;
+    }
+    rows_hide(show);
+    if (show) {                             /* our names keep the page's look */
+        int r;
+        for (r = 0; r < NF_ROWS; r++) {
+            uint32_t el = menu_find(s_ao_menu, NF_ROW_ID + (uint32_t)r, 5);
+            if (el && (MEM8(el + 0xC4) == 7 || MEM32(el + 0xC0) != el + 0x94))
+                label_look(el, r);
+            el = menu_find(s_ao_menu, NF_ROW_ID + (uint32_t)r, 9);
+            if (el && (MEM8(el + 0x158) == 7 || MEM32(el + 0x154) != el + 0x128))
+                value_look(el, r);
+        }
+    }
+}
+
+/* ---- The pause menu's Controls: the keys and buttons there -------------
+ * In a mission on foot (enhanced) the pause menu's CONTROLS tab (its window
+ * pointer on the tab, x 339..457) takes A (accept, or its prompt clicked;
+ * as the driving missions' tab; X is the tab's own, the Y axis turned round):
+ * the tab then shows the keys of the mouse and keyboard or the controller's
+ * buttons for on foot, edited as on the settings page (the same state:
+ * s_settings_mode 2, page 0, its rows, Enter/A, Delete/X, Esc/B). The rows
+ * are texts made with the menu from the tab's own two -- "Y-Axis" (a name)
+ * and "Normal" (a value), whose looks they take -- in the panel below the
+ * tab's band: a first line (which controls), then seven rows 20 apart from
+ * y 185, scrolled through. The tab's own elements are hidden meanwhile
+ * (+0x7A 5, then drawn: pause_redraw) and given their states back
+ * after; the band stays. The menu's commands are all taken while it shows,
+ * and up, down, left, right, accept, X and back (Esc gives the pause
+ * menu's Start in a mission) are read here. Driving missions have their own
+ * pause menu in the other image. */
+#define NF_PAUSE_MENU 0x40000001u
+#define NF_PEL_ID     0x1000F040u        /* ours: + 2 * line, + 1 for the value */
+#define PAUSE_LINES   8                  /* the first line, then the rows */
+#define PAUSE_SHOWN   (PAUSE_LINES - 1)
+#define PAUSE_ROW_Y(r) (r ? 185 + 20 * ((r) - 1) : 160)
+
+static uint32_t s_pause_menu, s_pname_def[0x10], s_pvalue_def[0x10];
+static uint32_t s_pel[PAUSE_LINES][2];   /* each line's name and value */
+static uint32_t s_phid[64];              /* the tab's own, hidden while ours show */
+static uint8_t s_phid_st[64];
+static int16_t s_phid_x[64];             /* their places (the arrows are moved away) */
+static int s_nphid;
+static uint32_t s_pprompt_str, s_pprompt_id, s_pprompt_ours;   /* the bar's own text, while ours shows */
+static const char *s_pprompt_now;
+
+/* An element at a place of the pause menu (its own share one id). */
+static uint32_t pause_find(unsigned type, int x, int y)
+{
+    uint32_t e;
+    int k;
+
+    for (e = menu_first(s_pause_menu), k = 0; e && k < 512; e = MEM32(e), k++)
+        if (MEM8(e + 0x7B) == type && (int16_t)MEM16(e + 0x70) == x && (int16_t)MEM16(e + 0x72) == y)
+            return e;
+    return 0;
+}
+
+/* Built with the menu (sub_00092C40), after its last element (the layout's
+ * chooser): ours from the two texts' definitions, hidden. */
+static void pause_rows_make(uint32_t win, uint32_t a3)
+{
+    uint32_t sp = g_esp, d;
+    int r, v, k;
+
+    g_esp -= 0x40;
+    d = g_esp;
+    for (r = 0; r < PAUSE_LINES; r++)
+        for (v = 0; v < 2; v++) {
+            uint32_t el;
+            for (k = 0; k < 0x10; k++)
+                MEM32(d + 4 * k) = v ? s_pvalue_def[k] : s_pname_def[k];
+            MEM16(d + 0x1C) = (uint16_t)(r ? (v ? 180 : 250) : (v ? 93 : 260));   /* widths */
+            el = make_element(win, d, a3, NF_PEL_ID + 2 * (uint32_t)r + (uint32_t)v,
+                              r ? (v ? 392 : 128) : (v ? 463 : 112), PAUSE_ROW_Y(r));   /* as the driving tab's lines */
+            s_pel[r][v] = el;
+            if (el) {
+                for (k = 0x7C; k < 0x94; k += 4)
+                    MEM32(el + (uint32_t)k) = 0;
+                MEM8(el + 0x7A) = 5;
+            }
+        }
+    g_esp = sp;
+}
+
+/* A text's look from another (k_text_look), laid out again with t. */
+static void pause_text(uint32_t el, uint32_t model, uint32_t colour, int slot, const char *t)
+{
+    static const int cols[] = { 0xB4, 0xB8, 0xFC, 0x100 };
+    size_t k;
+
+    if (!el)
+        return;
+    if (model) {
+        for (k = 0; k < sizeof k_text_look / sizeof k_text_look[0]; k++)
+            MEM32(el + k_text_look[k]) = MEM32(model + k_text_look[k]);
+        MEM32(el + 0xC0) = el + 0x94;
+    }
+    if (colour)                             /* only the colours: the place stays the model's */
+        for (k = 0; k < sizeof cols / sizeof cols[0]; k++)
+            MEM32(el + cols[k]) = MEM32(colour + cols[k]);
+    set_text(el, gstr(slot, t), 0);
+}
+
+/* A line: the first says which controls, the rows a page row's name and
+ * value (row r is the page's row r), all placed as the value ("Normal", from
+ * the left); the chosen line in its colour, the others in the name's
+ * ("Y-Axis"). */
+static void pause_row_draw(int row)
+{
+    uint32_t name = pause_find(5, 400, 160), value = pause_find(5, 463, 160);
+    int sel = row == s_focus_row;
+
+    if (row < 0 || row >= PAUSE_LINES || !s_pel[row][0])
+        return;
+    if (row == 0) {
+        pause_text(s_pel[0][0], value, sel ? value : name, GS_PAUSE0, s_controls_pad ? "~H Controller" : "~H Mouse and keyboard");
+        pause_text(s_pel[0][1], name, name, GS_PAUSE0 + 1, "On foot");
+        return;
+    }
+    pause_text(s_pel[row][0], value, sel ? value : name, GS_PAUSE0 + 2 * row, row_label_text(row));
+    pause_text(s_pel[row][1], value, sel ? value : name, GS_PAUSE0 + 2 * row + 1, row_value_text(row));
+}
+
+/* The bar of prompts (0x1000006F): CONTROLS's own with Customize, or the
+ * page's; NULL gives the bar its own text back. */
+static void pause_prompt(const char *want)
+{
+    uint32_t bar = menu_find(s_pause_menu, 0x1000006F, 5);
+
+    if (!bar || want == s_pprompt_now)
+        return;
+    if (want && !s_pprompt_now) {
+        s_pprompt_str = MEM32(bar + 0xF4);
+        s_pprompt_id = MEM32(bar + 0xF0);
+    }
+    s_pprompt_now = want;
+    if (want) {
+        s_pprompt_ours = gstr(GS_PAUSE_PROMPT, want);
+        set_text(bar, s_pprompt_ours, 0);
+    } else if (MEM32(bar + 0xF4) == s_pprompt_ours) {   /* not if another tab's is set meanwhile */
+        set_text(bar, s_pprompt_id && s_pprompt_id != 0xFFFFFFFF ? 0 : s_pprompt_str,
+                 s_pprompt_id == 0xFFFFFFFF ? 0 : s_pprompt_id);
+    }
+}
+
+/* An element drawn again by its type's drawing (sub_00072A90(window,
+ * menu, element), as the menu's update does): an element has its pictures
+ * made once and kept, and a hidden one has them taken away there (its
+ * parent or itself hidden, +0x7A & 1). A state alone changes nothing on the
+ * screen until then. */
+static void pause_redraw(uint32_t el)
+{
+    uint32_t a[3] = { MENU_WINDOW(0), s_pause_menu, el };
+
+    guest_call(sub_00072A90, 3, a);
+}
+
+/* The tab's own hidden: gone out (5), and drawn so. */
+static void pause_hide(void)
+{
+    int k;
+
+    for (k = 0; k < s_nphid; k++)
+        if (MEM8(s_phid[k] + 0x7A) != 5
+            || (MEM8(s_phid[k] + 0x7B) == 10 && (int16_t)MEM16(s_phid[k] + 0x70) != -2000)) {
+            MEM8(s_phid[k] + 0x7A) = 5;
+            if (MEM8(s_phid[k] + 0x7B) == 10)   /* the up and down arrows: hidden, they still show */
+                MEM16(s_phid[k] + 0x70) = (uint16_t)-2000;
+            pause_redraw(s_phid[k]);
+        }
+}
+
+static void pause_edit(int on)
+{
+    uint32_t e;
+    int k, r, v, w;
+
+    if (on) {
+        s_nphid = 0;
+        for (w = 0; w < 5; w++) {            /* each open window with a pause menu */
+            uint32_t m = MEM32(MENU_WINDOW(w) + 0x1BC);
+            int pause = 0;
+            if (!MEM8(MENU_WINDOW(w) + 0x1D1) || !m)
+                continue;
+            for (e = menu_first(m), k = 0; e && k < 512; e = MEM32(e), k++)
+                pause |= MEM8(e + 0x7B) == 5 && MEM32(e + 0x18) == 0x10000028 && MEM32(e + 0xF0) == 0x492
+                         && (int16_t)MEM16(e + 0x70) == 400 && (int16_t)MEM16(e + 0x72) == 160;
+            if (!pause)
+                continue;
+            for (e = menu_first(m), k = 0; e && k < 512; e = MEM32(e), k++) {
+                uint8_t st = MEM8(e + 0x7A), t = MEM8(e + 0x7B);
+                if (MEM32(e + 0x18) != 0x10000028 || t == 1 || s_nphid == 64)
+                    continue;
+                if (t == 5 && (int16_t)MEM16(e + 0x74) >= 400)   /* the band */
+                    continue;
+                s_phid[s_nphid] = e;
+                s_phid_x[s_nphid] = (int16_t)MEM16(e + 0x70);
+                s_phid_st[s_nphid++] = st;
+            }
+        }
+        pause_hide();
+        s_settings_mode = 2;
+        s_pause_edit = 1;
+        s_pclick = s_pclick_prompt = 0;
+        s_key_page = s_key_top = s_key_slot = 0;
+        s_key_listen = s_key_quiet = 0;
+        s_focus_row = 0;
+        keys_load();
+        nf_pad_load();
+        mkb_capture_start(1);
+        for (r = 0; r < PAUSE_LINES; r++)
+            for (v = 0; v < 2; v++)
+                if (s_pel[r][v])
+                    MEM8(s_pel[r][v] + 0x7A) = 2;
+        rows_refresh();
+    } else {
+        for (k = 0; k < s_nphid; k++) {
+            MEM8(s_phid[k] + 0x7A) = s_phid_st[k];
+            MEM16(s_phid[k] + 0x70) = (uint16_t)s_phid_x[k];
+            pause_redraw(s_phid[k]);
+        }
+        s_nphid = 0;
+        for (r = 0; r < PAUSE_LINES; r++)
+            for (v = 0; v < 2; v++)
+                if (s_pel[r][v]) {
+                    MEM8(s_pel[r][v] + 0x7A) = 5;
+                    pause_redraw(s_pel[r][v]);
+                }
+        s_settings_mode = 0;
+        s_pause_edit = 0;
+        s_key_listen = 0;
+        s_focus_row = -1;
+        mkb_capture_start(0);
+    }
+}
+
+/* The line under the mouse (the window's points): the first line on the
+ * band, the rows 20 high from y 185; -1 for none. */
+static int pause_row_at(int x, int y)
+{
+    uint32_t menu = s_pause_menu;
+    int n = key_items(), shown = n < PAUSE_SHOWN ? n : PAUSE_SHOWN, r;
+
+    x -= (int16_t)MEM16(menu + 0x70);
+    y -= (int16_t)MEM16(menu + 0x72);
+    if (x < 88 || x >= 553)
+        return -1;
+    if (y >= 156 && y < 183)
+        return 0;
+    for (r = 1; r <= shown; r++)
+        if (y >= PAUSE_ROW_Y(r) - 2 && y < PAUSE_ROW_Y(r) + 18)
+            return r;
+    return -1;
+}
+
+static void pause_focus(int row)
+{
+    int was = s_focus_row;
+
+    s_focus_row = row;
+    s_key_slot = 0;
+    pause_row_draw(was);
+    pause_row_draw(row);
+}
+
+/* Up or down: the next line, the rows scrolled at their ends; from the first
+ * line up to the last row and back round, on a new press only. */
+static void pause_move(int dir, int fresh)
+{
+    int n = key_items(), shown = n < PAUSE_SHOWN ? n : PAUSE_SHOWN, f = s_focus_row, was = s_focus_row;
+    int top = s_key_top;
+
+    if (dir < 0) {
+        if (f == 0) {
+            if (!fresh)
+                return;
+            s_key_top = n - shown;
+            f = shown;
+        } else if (f == 1 && s_key_top > 0) {
+            s_key_top--;
+        } else {
+            f--;
+        }
+    } else {
+        if (f == shown && s_key_top + shown < n) {
+            s_key_top++;
+        } else if (f == shown) {
+            if (!fresh)
+                return;
+            s_key_top = 0;
+            f = 0;
+        } else {
+            f++;
+        }
+    }
+    s_focus_row = f;
+    s_key_slot = 0;
+    if (s_key_top != top) {
+        rows_refresh();
+    } else {
+        pause_row_draw(was);
+        pause_row_draw(f);
+    }
+}
+
+int mkb_in_use(void);                                /* xboxrecomp mkb_input.h */
+
+static void pause_frame(void)
+{
+    static int prev_dir, prev_lr, acc_held, x_held, y_held, back_held;
+    static long next;
+    uint32_t win = MENU_WINDOW(0), cur = MEM32(win + 0x94);
+    int controls, k, dir, lr, acc, x, y, back;
+    long now = now_ms();
+
+    controls = s_pause_menu && MEM32(win + 0x1BC) == s_pause_menu && MEM8(win + 0x1D1) && cur
+               && (int16_t)MEM16(cur + 0x24) >= 339 && (int16_t)MEM16(cur + 0x24) <= 457
+               && (int16_t)MEM16(cur + 0x26) < 145 && !menu_frontend_open();
+    if (!controls) {
+        if (s_pause_edit)
+            pause_edit(0);
+        if (s_pause_menu && MEM32(win + 0x1BC) == s_pause_menu)
+            pause_prompt(NULL);
+        else
+            s_pprompt_now = NULL;           /* the menu gone: its bar is made again */
+        return;
+    }
+    x = menu_cmd(0x21);
+    y = menu_cmd(0x20);
+    acc = menu_cmd(0x1F);
+    if (!s_pause_edit) {                    /* A, as in the driving missions; X stays the Y axis turned round */
+        pause_prompt("~A Edit ~X Invert ~V Scroll ~H Next ~S Continue");
+        MEMF(0x1FE6E4 + 0x1F * 4) = 0.0f;
+        MEMF(0x1FE6E4 + 0x19 * 4) = 0.0f;
+        if (acc && !acc_held) {
+            menu_cmds_quiet();
+            pause_edit(1);
+            acc_held = back_held = x_held = y_held = 1;   /* until let go */
+            prev_dir = prev_lr = 0;
+            return;
+        }
+        acc_held = acc;
+        return;
+    }
+    pause_hide();
+    k = mkb_capture_key();
+    pause_prompt(s_key_listen ? (s_controls_pad ? "~S Cancel" : "~B Cancel")
+                              : "~A Change ~V Scroll ~X Remove ~B Back");
+    if (s_key_quiet && !s_key_listen) {     /* until the key bound is let go */
+        s_key_quiet = menu_cmds_quiet();
+        x_held = y_held = acc_held = back_held = 1;
+        return;
+    }
+    if (keys_listen_frame(k)) {
+        s_pclick = s_pclick_prompt = 0;     /* a click while listening is the key */
+        return;
+    }
+    dir = menu_cmd(0x1B) ? 1 : menu_cmd(0x1A) ? -1 : 0;
+    lr = menu_cmd(0x1D) ? 1 : menu_cmd(0x1C) ? -1 : 0;
+    back = menu_cmd(0x22) || menu_cmd(0x1E);
+    menu_cmds_quiet();
+    if (s_pclick_prompt) {                  /* a prompt clicked: what its key does here */
+        if (s_pclick_prompt == 0x1F)
+            acc = 1, acc_held = 0;
+        else if (s_pclick_prompt == 0x22 || s_pclick_prompt == 0x1E)
+            back = 1, back_held = 0;
+        else if (s_pclick_prompt == 0x21)
+            keys_delete(0x2E, 0);
+        s_pclick_prompt = 0;
+    }
+    if (s_pclick) {                         /* a row clicked: chosen; the chosen one, as accept */
+        int r = pause_row_at(s_pclick_x, s_pclick_y);
+        s_pclick = 0;
+        if (r >= 0 && r != s_focus_row)
+            pause_focus(r);
+        else if (r >= 0)
+            acc = 1, acc_held = 0;
+    }
+    if (back && !back_held) {
+        pause_edit(0);
+        back_held = x_held = y_held = 1;
+        return;
+    }
+    keys_delete(k, x && !x_held && !mkb_in_use());
+    if (dir) {                              /* a press moves once, held it goes on after a moment */
+        if (dir != prev_dir) {
+            pause_move(dir, 1);
+            next = now + 400;
+        } else if (now - next >= 0) {
+            pause_move(dir, 0);
+            next = now + 70;
+        }
+    }
+    if (lr && lr != prev_lr) {
+        if (s_focus_row == 0) {             /* which controls */
+            s_controls_pad ^= 1;
+            s_key_top = s_key_slot = 0;
+            rows_refresh();
+        } else {
+            row_step(s_focus_row, lr);
+        }
+    }
+    if (acc && !acc_held && s_focus_row >= 0) {
+        if (s_focus_row == 0) {
+            s_controls_pad ^= 1;
+            s_key_top = s_key_slot = 0;
+            rows_refresh();
+        } else if (is_key_row(s_focus_row)) {
+            s_key_listen = 1;
+            s_key_listen_tick = now;
+            mkb_capture_start(1);
+            pad_capture(1);
+            pause_row_draw(s_focus_row);
+        } else {
+            row_step(s_focus_row, 1);
+        }
+    }
+    prev_dir = dir;
+    prev_lr = lr;
+    acc_held = acc;
+    x_held = x;
+    y_held = y;
+    back_held = back;
+}
+
+/* The title's menu switch, sub_00073240(0x13, window, 0x44, menu id, 0):
+ * leaving the settings page goes back to the main menu, not to Edit BOND.
+ * (Back from Controls never gets here: keys_frame takes the command.) */
+extern void sub_00073240_gen(void);
+
+void sub_00073240(void)
+{
+    if (nf_enhanced() && s_settings_mode && s_ao_menu && MEM32(MENU_WINDOW(0) + 0x1BC) == s_ao_menu
+            && MEM32(g_esp + 16) == NF_EDIT_BOND)
+        MEM32(g_esp + 16) = NF_MAIN_MENU;
+    sub_00073240_gen();
+}
+
+/* ---- Building ---------------------------------------------------------- */
+
+void sub_00092C40(void)
+{
+    uint32_t win = MEM32(g_esp + 4), msg = MEM32(g_esp + 8), def = MEM32(g_esp + 12), a3 = MEM32(g_esp + 16);
+    uint32_t id = 0, type = 0, menu = 0;
+    int k, add_main = 0, add_rows = 0, add_pause = 0;
+
+    if (nf_enhanced() && msg == 0x42 && def) {
+        id = MEM32(def);
+        type = MEM8(def + 0x21);
+        menu = MEM32(win + 0x1BC);
+        if (type == 13 && id == NF_MAIN_MENU)
+            s_main_menu = menu;
+        if (type == 13 && id == NF_AO_MENU)
+            s_ao_menu = menu;
+        if (type == 13 && id == NF_PAUSE_MENU) {
+            s_pause_menu = menu;
+            memset(s_pel, 0, sizeof s_pel);
+            s_pname_def[0] = s_pvalue_def[0] = 0;
+            s_pprompt_now = NULL;
+        }
+        if (type == 1 && id >= 0x10000002 && id <= 0x10000004 && menu == s_main_menu) {
+            MEM16(def + 0x1A) = (uint16_t)(MAIN_BTN_Y + MAIN_BTN_STEP * (int)(id - 0x10000002));
+            add_main = id == 0x10000004;
+        } else if (type == 200 && id == 0x10000225 && menu == s_main_menu) {
+            MEM16(def + 0x1A) = MAIN_DESC_Y;
+        } else if (menu == s_pause_menu && s_pause_menu) {
+            int dx = (int16_t)MEM16(def + 0x18), dy = (int16_t)MEM16(def + 0x1A);
+            if (type == 5 && dx == 400 && dy == 160)
+                for (k = 0; k < 0x10; k++)
+                    s_pname_def[k] = MEM32(def + 4 * k);
+            if (type == 5 && dx == 463 && dy == 160)
+                for (k = 0; k < 0x10; k++)
+                    s_pvalue_def[k] = MEM32(def + 4 * k);
+            add_pause = type == 6 && dx == 113 && dy == 156 && s_pname_def[0] && s_pvalue_def[0];
+        } else if (menu == s_ao_menu && s_ao_menu) {
+            if (type == 5 && id == 0x10000124)
+                for (k = 0; k < 0x10; k++)
+                    s_ao_label_def[k] = MEM32(def + 4 * k);
+            if (type == 9 && id == 0x10000124)
+                for (k = 0; k < 0x10; k++)
+                    s_ao_chooser_def[k] = MEM32(def + 4 * k);
+            add_rows = type == 9 && id == 0x1000023B && s_ao_label_def[0] && s_ao_chooser_def[0];
+        }
+    }
+    sub_00092C40_gen();
+    if (add_main) {
+        s_main_btn[0] = make_element(win, def, a3, NF_SET_ID, (int16_t)MEM16(def + 0x18), MAIN_BTN_Y + MAIN_BTN_STEP * 3);
+        s_main_btn[1] = make_element(win, def, a3, NF_QUIT_ID, (int16_t)MEM16(def + 0x18), MAIN_BTN_Y + MAIN_BTN_STEP * 4);
+        btn_label(0);
+        btn_label(1);
+        /* The five 25 apart, each 23 high: with the layout's 28 they
+         * overlapped, and the menu's step up (sub_000734D0, by the rects)
+         * went past one; touching ones (25) did the same. */
+        {
+            uint32_t e;
+            for (e = menu_first(s_main_menu), k = 0; e && k < 512; e = MEM32(e), k++) {
+                uint32_t eid = MEM32(e + 0x18);
+                if (MEM8(e + 0x7B) == 1 && ((eid >= 0x10000002 && eid <= 0x10000004) || eid == NF_SET_ID || eid == NF_QUIT_ID)
+                        && (int16_t)MEM16(e + 0x76) > MAIN_BTN_STEP - 2)
+                    MEM16(e + 0x76) = MAIN_BTN_STEP - 2;
+            }
+        }
+    }
+    if (add_rows) {
+        settings_rows_make(win, a3);
+    }
+    if (add_pause)
+        pause_rows_make(win, a3);
+}
+
+/* ---- Events -------------------------------------------------------------
+ * An element's event (sub_0008E320: [esp+8] the element, its id at +0x18,
+ * [esp+12] the event; the title's handlers go by the id): 0x4E chosen, 0x4B
+ * accepted. Settings opens the page (the switch Codenames makes,
+ * sub_000859C0); Quit ends the run (nf_quit, main.c). Chosen, each sets the
+ * description below the buttons (0x10000225): Quit has none, so it gets the
+ * title's blank (0x160D8C). A row of the page shows its description and
+ * turns its value. */
+extern void sub_0008E320_gen(void);
+void nf_quit(void);   /* main.c */
+
+void sub_0008E320(void)
+{
+    uint32_t el = MEM32(g_esp + 8), ev = MEM32(g_esp + 12), id;
+    int row;
+
+    if (!nf_enhanced() || !el) {
+        sub_0008E320_gen();
+        return;
+    }
+    id = MEM32(el + 0x18);
+    if (id == NF_QUIT_ID) {
+        if (ev == 0x4B)
+            nf_quit();
+        if (ev == 0x4E)
+            set_desc(0x160D8C);
+    } else if (id == NF_SET_ID) {
+        if (ev == 0x4E)
+            set_desc(gstr(GS_DESC, "Graphics and controls."));
+        if (ev == 0x4B) {
+            uint32_t a[5] = { 0x13, MENU_WINDOW(0), 0x44, NF_AO_MENU, 0 };
+            s_settings_mode = 1;
+            guest_call(sub_00073240_gen, 5, a);
+        }
+    } else if (id == NF_AO_MENU && ev == 0x4C) {
+        sub_0008E320_gen();                 /* the page fills its own first */
+        page_fill();
+        return;
+    } else if (id == NF_AO_MENU && ev == 0x4B && s_settings_mode) {
+        /* Confirm on the settings page: back to the main menu, on Controls
+         * there. On Controls: a new key for the chosen row. The page's own
+         * handler would save its blanked choosers to the profile. */
+        static long last;
+        long now = (long)(clock() * 1000 / CLOCKS_PER_SEC);
+        int again = now - last < 100;
+
+        /* Enter gives two accepts (0x1F and 0x19) at once, the second
+         * while the first is still answered (a new page fills): one answer. */
+        if (!again)
+            last = now;
+        if (again) {
+        } else if (s_settings_mode == 1 && s_focus_row == nf_settings_rows()) {
+            controls_mode(1);
+        } else if (s_settings_mode == 2) {
+            if (is_key_row(s_focus_row) && !s_key_quiet) {
+                s_key_listen = 1;
+                s_key_listen_tick = (long)(clock() * 1000 / CLOCKS_PER_SEC);
+                mkb_capture_start(1);       /* from now: the key held for Enter is no new one */
+                pad_capture(1);             /* and the button held for it */
+                row_value(s_focus_row);
+                set_desc(gstr(GS_DESC, row_desc_text(s_focus_row)));
+            } else if (s_focus_row >= 0) {
+                row_step(s_focus_row, 1);
+            }
+        } else {
+            uint32_t a[5] = { 0x13, MENU_WINDOW(0), 0x44, NF_MAIN_MENU, 0 };
+            guest_call(sub_00073240_gen, 5, a);
+        }
+        /* Answered here, the title's handler not run: its return (cdecl,
+         * ret) taken off the stack as it would. Left there, the caller's
+         * registers came back four bytes off -- the window loop
+         * (sub_00094370) then went on with window 0x25F1D1 and crashed. */
+        g_eax = 0;
+        g_esp += 4;
+        return;
+    } else if ((row = our_row(id)) >= 0) {
+        if (ev == 0x4E) {
+            int was = s_focus_row;
+            s_focus_row = row;
+            if (was != row && s_settings_mode == 2) {   /* the brackets go with the row */
+                s_key_slot = 0;
+                if (was >= 0)
+                    row_value(was);
+                row_value(row);
+            }
+            set_desc(gstr(GS_DESC, row_desc_text(row)));
+        }
+    }
+    sub_0008E320_gen();
+}
+
+/* ---- The controller's layout Custom (nf_pad.h) ---------------------------
+ *
+ * A codename's layout is the word at 0x1FE6DE + player * 0x158 (the player
+ * tables of 0x1FE6D0; the profile keeps it in four bits, sub_0006ED30).
+ * sub_000DE720 turns each pad into commands through it (eight branches,
+ * 0xDF698); every other reader passes a value past 7 over: the controller
+ * setup's labels (sub_00073D10), the pause menu's list (sub_000749C0). So
+ * Custom is 8 there. While the frame's commands are made it reads as the
+ * layout whose sticks Custom keeps, and then the buttons' commands are
+ * Custom's: 0x07 jump, 0x08 crouch, 0x09 fire, 0x0A/0x0B previous and next
+ * gadget, 0x0C alternate fire, 0x0D vision, 0x0E use, 0x0F/0x10 previous and
+ * next weapon, 0x13 manual aim, 0x06 the zoom (D-pad down less up). The
+ * menus' commands (0x19 on) are the layouts' common part and stay. */
+extern void sub_00073D10_gen(void);
+extern void sub_0008CE70_gen(void);
+extern void sub_000749C0_gen(void);
+
+#define PAD_PLAYER(p) (0x1FE6D0u + (uint32_t)(p) * 0x158u)
+#define PAD_LAYOUT(p) (PAD_PLAYER(p) + 0x0E)
+
+static const uint8_t k_pad_cmd[NF_PA_COUNT] = {
+    0x09, 0x0C, 0x13, 0x07, 0x08, 0x0E, 0x0E, 0x0D, 0x10, 0x0F, 0x0B, 0x0A, 0xFF, 0xFF,
+};
+
+static void pad_custom_frame(const int custom[4])
+{
+    int p, a;
+
+    s_pad_custom0 = s_pad_use_btn = s_pad_reload_btn = s_pad_split = 0;
+    for (p = 0; p < 4; p++) {
+        uint32_t cmds = PAD_PLAYER(p) + 0x14, port, bits;
+        static const uint8_t made[] = { 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x13 };
+        size_t i;
+
+        if (!custom[p] || !MEM8(PAD_PLAYER(p) + 0x155))     /* its pad not there */
+            continue;
+        port = MEM8(PAD_PLAYER(p) + 0x156);
+        bits = guest_call(sub_000E7F90, 1, &port);
+        for (i = 0; i < sizeof made; i++)
+            MEMF(cmds + made[i] * 4u) = 0.0f;
+        for (a = 0; a < NF_PA_COUNT; a++)
+            if (k_pad_cmd[a] != 0xFF && (bits & nf_pad_mask(a)))
+                MEMF(cmds + k_pad_cmd[a] * 4u) = 1.0f;
+        MEMF(cmds + 0x06 * 4u) = (float)(((bits & nf_pad_mask(NF_PA_ZOOMOUT)) != 0) - ((bits & nf_pad_mask(NF_PA_ZOOMIN)) != 0));
+        if (p == 0) {
+            s_pad_custom0 = 1;
+            s_pad_use_btn = (bits & nf_pad_mask(NF_PA_USE)) != 0;
+            s_pad_reload_btn = (bits & nf_pad_mask(NF_PA_RELOAD)) != 0;
+            s_pad_split = nf_pad_mask(NF_PA_USE) != nf_pad_mask(NF_PA_RELOAD);
+        }
+    }
+}
+
+/* What a button of Custom does, in the setup's words: its actions, a pair
+ * of next and previous as one ("Cycle Weapon"), "" for none. */
+static void pad_row_text(unsigned mask, char *out, size_t cap)
+{
+    static const struct { int a, b; const char *both; } pairs[] = {
+        { NF_PA_NEXTWPN, NF_PA_PREVWPN, "Cycle Weapon" }, { NF_PA_NEXTGAD, NF_PA_PREVGAD, "Cycle Gadget" },
+        { NF_PA_ZOOMIN, NF_PA_ZOOMOUT, "Zoom" }, { NF_PA_USE, NF_PA_RELOAD, "Reload/Action" },
+    };
+    int a, done[NF_PA_COUNT] = { 0 };
+    size_t i;
+
+    out[0] = 0;
+    for (a = 0; a < NF_PA_COUNT; a++) {
+        const char *name = nf_pad_action(a)->short_label;
+        if (done[a] || !(nf_pad_mask(a) & mask))
+            continue;
+        for (i = 0; i < sizeof pairs / sizeof pairs[0]; i++)
+            if ((pairs[i].a == a || pairs[i].b == a) && (nf_pad_mask(pairs[i].a) & mask)
+                    && (nf_pad_mask(pairs[i].b) & mask)) {
+                name = pairs[i].both;
+                done[pairs[i].a] = done[pairs[i].b] = 1;
+            }
+        snprintf(out + strlen(out), cap - strlen(out), "%s%s", out[0] ? "/" : "", name);
+    }
+}
+
+/* The setup's labels by button (sub_00073D10: element ids of window w's
+ * page): the sticks and Start keep the layout's own. */
+static const struct { uint32_t id; unsigned mask; } k_pad_labels[] = {
+    { 0x1000003F, 1u << 23 }, { 0x10000040, 1u << 21 }, { 0x10000041, 1u << 20 }, { 0x10000042, 1u << 19 },
+    { 0x10000043, 1u << 17 }, { 0x10000045, 1u << 16 }, { 0x10000044, 1u << 18 }, { 0x10000047, 1u << 22 },
+    { 0x10000049, (1u << 2) | (1u << 3) }, { 0x1000004A, (1u << 0) | (1u << 1) }, { 0x10000095, 1u << 5 },
+    { 0x10000051, 1u << 6 },
+};
+
+static void pad_setup_labels(uint32_t win)
+{
+    size_t i;
+    char t[64];
+
+    for (i = 0; i < sizeof k_pad_labels / sizeof k_pad_labels[0]; i++) {
+        uint32_t a[5] = { win, k_pad_labels[i].id, 0x18, 0, 0 };
+        pad_row_text(k_pad_labels[i].mask, t, sizeof t);
+        a[3] = gstr(GS_PAD_ROW0 + (int)i, t[0] ? t : " ");
+        guest_call(sub_00072820, 5, a);
+    }
+    {
+        uint32_t a[5] = { win, 0x10000050, 0x18, 0, 0 };
+        a[3] = gstr(GS_PAD_DESC, "Your own button layout. Change it in Settings, Controls.");
+        guest_call(sub_00072820, 5, a);
+    }
+}
+
+/* both modes: a codename set to Custom in the enhanced mode reads as Classic
+ * Bond (7) in the original one, whose readers have no layout 8. */
+static int pad_layout_stand_in(void)
+{
+    return nf_enhanced() ? nf_pad_sticks_layout(nf_pad_sticks()) : 7;
+}
+
+/* The labels of a layout (window, layout): Custom's are the stick layout's
+ * with the buttons' own. */
+void sub_00073D10(void)
+{
+    uint32_t win = MEM32(g_esp + 4), arg = g_esp + 8;
+
+    if (!nf_enhanced() || MEM32(arg) != NF_PAD_CUSTOM) {
+        sub_00073D10_gen();
+        return;
+    }
+    MEM32(arg) = (uint32_t)pad_layout_stand_in();
+    sub_00073D10_gen();
+    MEM32(arg) = NF_PAD_CUSTOM;
+    pad_setup_labels(win);
+}
+
+/* The controller setup's page made (window, ..., event 0x4C): its chooser
+ * (0x10000025, type 9: items from [+0x2F0], count [+0x2F8]; 0x10 adds one,
+ * a text and the value it stands for) lists the eight
+ * layouts and stands on the codename's; Custom is added as the ninth. */
+void sub_0008CE70(void)
+{
+    uint32_t win = MEM32(g_esp + 4), ev = MEM32(g_esp + 16), ch;
+    int layout = (int16_t)MEM16(PAD_LAYOUT(0)), custom = layout == NF_PAD_CUSTOM && ev == 0x4C;
+
+    if (custom)                             /* both modes: see pad_layout_stand_in */
+        MEM16(PAD_LAYOUT(0)) = (uint16_t)pad_layout_stand_in();
+    sub_0008CE70_gen();
+    if (custom)
+        MEM16(PAD_LAYOUT(0)) = NF_PAD_CUSTOM;
+    if (!nf_enhanced() || ev != 0x4C)
+        return;
+    ch = menu_find(MEM32(MENU_WINDOW(win) + 0x1BC), 0x10000025, 9);
+    if (ch && MEM32(ch + 0x2F8) == 8)
+        el_msg(ch, 0x10, gstr(GS_PAD, "Custom"), NF_PAD_CUSTOM);   /* its text and its value */
+    if (ch && custom) {
+        el_msg(ch, 0x1E, NF_PAD_CUSTOM, 0);
+        pad_setup_labels(win);
+    }
+}
+
+/* The pause menu's controls (window, layout): lines "~<button> <what>" made
+ * into 32-byte texts from 0x224D98 (count 0x2245F0) and listed in element
+ * 0x10000028 (type 10). Custom's are the stick layout's lines with the
+ * buttons' words: the glyph after '~' names the button (~C White, ~D Black,
+ * ~H and ~V the D-pad's two axes, the triggers ~L ~M ~O ~K ~Q and ~R ~N ~P
+ * by the pad's kind). */
+static unsigned pad_glyph_mask(char g)
+{
+    switch (g) {
+    case 'A': return 1u << 16;
+    case 'B': return 1u << 17;
+    case 'X': return 1u << 18;
+    case 'Y': return 1u << 19;
+    case 'C': return 1u << 21;
+    case 'D': return 1u << 20;
+    case 'H': return (1u << 2) | (1u << 3);
+    case 'V': return (1u << 0) | (1u << 1);
+    case 'L': case 'M': case 'O': case 'K': case 'Q': return 1u << 22;
+    case 'R': case 'N': case 'P': return 1u << 23;
+    }
+    return 0;
+}
+
+void sub_000749C0(void)
+{
+    uint32_t arg = g_esp + 8;
+    int custom = MEM32(arg) == NF_PAD_CUSTOM, n, k;
+
+    if (custom)                             /* both modes: see pad_layout_stand_in */
+        MEM32(arg) = (uint32_t)pad_layout_stand_in();
+    sub_000749C0_gen();
+    if (custom)
+        MEM32(arg) = NF_PAD_CUSTOM;
+    if (!custom || !nf_enhanced())
+        return;
+    for (n = MEM8(0x2245F0), k = 0; k < n && k < 32; k++) {
+        uint32_t t = 0x224D98 + (uint32_t)k * 32;
+        unsigned mask = MEM8(t) == '~' ? pad_glyph_mask((char)MEM8(t + 1)) : 0;
+        char w[64];
+        int i;
+        if (!mask || MEM8(t + 2) != ' ')
+            continue;
+        pad_row_text(mask, w, sizeof w);
+        for (i = 0; w[i] && i < 32 - 4; i++)
+            MEM8(t + 3 + (uint32_t)i) = (uint8_t)w[i];
+        MEM8(t + 3 + (uint32_t)i) = 0;
+    }
+}
+
+/* The pause menu's chooser of layouts (0x10000028, type 9, made with the
+ * eight in sub_00080030): Custom added once it shows, and stood on for a
+ * codename set to it, the lines then made for it. */
+static void pad_pause_frame(void)
+{
+    int w;
+
+    for (w = 0; w < 5; w++) {
+        uint32_t menu = MEM32(MENU_WINDOW(w) + 0x1BC), ch = menu ? menu_find(menu, 0x10000028, 9) : 0;
+        if (!ch || MEM32(ch + 0x2F8) != 8)
+            continue;
+        el_msg(ch, 0x10, gstr(GS_PAD, "Custom"), NF_PAD_CUSTOM);   /* its text and its value */
+        if ((int16_t)MEM16(PAD_LAYOUT(0)) == NF_PAD_CUSTOM) {
+            uint32_t a[2] = { (uint32_t)w, NF_PAD_CUSTOM };
+            el_msg(ch, 0x1E, NF_PAD_CUSTOM, 0);
+            guest_call(sub_000749C0, 2, a);
+        }
+    }
+}
+
+
+/* A layout chosen in the game's menus (sub_00072F60(player or 0xFFFF,
+ * layout): Controller Setup, the pause menu's Controls): Custom stays in use
+ * only if it was the one chosen. */
+extern void sub_00072F60_gen(void);
+void sub_00072F60(void)
+{
+    if (nf_enhanced()) {
+        int active = (int)MEM32(g_esp + 8) == NF_PAD_CUSTOM;
+        nf_pad_load();
+        if (active != nf_pad_active()) {
+            nf_pad_set_active(active);
+            nf_pad_save();
+        }
+    }
+    sub_00072F60_gen();
+}
+
+void sub_000DE720(void)
+{
+    static int pad_loaded;
+    size_t i;
+    int k, zoom, custom[4];
     const char *skip = NULL;
 
+    if (!pad_loaded && nf_enhanced()) {
+        nf_pad_load();
+        pad_loaded = 1;
+    }
+    /* Custom in use (Settings changed it, no other layout chosen since): so
+     * for every player, also over a codename loaded with another layout. */
+    if (nf_enhanced() && nf_pad_active())
+        for (k = 0; k < 4; k++)
+            MEM16(PAD_LAYOUT(k)) = NF_PAD_CUSTOM;
+    /* both modes: a player on Custom (8) plays the stick layout's commands,
+     * Classic Bond's in the original mode (pad_layout_stand_in) */
+    for (k = 0; k < 4; k++) {
+        custom[k] = (int16_t)MEM16(PAD_LAYOUT(k)) == NF_PAD_CUSTOM;
+        if (custom[k])
+            MEM16(PAD_LAYOUT(k)) = (uint16_t)pad_layout_stand_in();
+    }
     sub_000DE720_gen();
+    for (k = 0; k < 4; k++)
+        if (custom[k])
+            MEM16(PAD_LAYOUT(k)) = NF_PAD_CUSTOM;
     if (!nf_enhanced())
         return;
+    pad_custom_frame(custom);
+    pad_pause_frame();
+    refresh_frame();
+    use_reload_frame();
     /* One key on both +pause and +menu_back (Esc in mkb.ini): back in the
      * front-end menus, as Esc goes back on a PC; in a mission it pauses and
      * in the pause menu continues, as the PC version's Esc. Pressed alone,
@@ -1217,6 +3382,9 @@ void sub_000DE720(void)
         MEMF(0x1FE6E4 + (s_player_scoped ? 0x13 : 0x0C) * 4) = 1.0f;
     menu_overlay();
     menu_pointer();
+    main_buttons_frame();
+    settings_frame();
+    pause_frame();
 }
 
 /* PC prompts: while the keyboard and mouse are what the player used last,
@@ -1260,8 +3428,8 @@ static size_t prompt_text(char code, char *out, size_t cap)
 
     switch (code) {
     case 'A': k1 = prompt_key("+menu_accept", NULL); break;
-    case 'B': k1 = prompt_key("+menu_back", front ? NULL : "+pause"); break;
-    case 'X': k1 = prompt_key("+menu_x", NULL); break;
+    case 'B': k1 = prompt_key("+menu_back", front || s_pause_edit ? NULL : "+pause"); break;
+    case 'X': k1 = s_settings_mode == 2 ? "delete" : prompt_key("+menu_x", NULL); break;
     case 'Y': k1 = prompt_key("+menu_y", NULL); break;
     case 'S': k1 = prompt_key("+pause", front ? "+menu_back" : NULL); break;
     /* The D-pad's pictures (V, H, W) stay, as the arrow keys' shape and as
@@ -1276,7 +3444,7 @@ static int prompt_legend(const char *t, int codes)
     if (!strncmp(t, "Press ~", 7) || strstr(t, "  ~"))
         return 1;
     if (t[0] == '~' && t[1] && t[2] == ' ')
-        return codes > 1 || menu_frontend_open();
+        return codes > 1 || menu_frontend_open() || (s_pause_edit && t[1] != 'H');   /* not the keys' first line */
     return 0;
 }
 
@@ -1365,6 +3533,35 @@ void sub_0006CF50(void)
         mkb_command(2, f);
     space_look();
     missile_look();
+}
+
+/* The DAC's gamma ramp: D3D's SetGammaRamp (sub_001038F0: flags, then the
+ * ramp, 256 red, 256 green, 256 blue) keeps a new ramp and, without the
+ * immediate flag, has the flip at the next vblank (sub_0010B110) write it
+ * into the palette registers (sub_0010AC42, PRMDIO 0x3C8/0x3C9), which the
+ * console's DAC puts every shown pixel through. Flips are the toolkit's
+ * here, so the ramp goes to the window as the title sets it, for the next
+ * frame shown. Nightfire sets one for each
+ * level (sub_000DCE50, from sub_000E4110's curve) when the console's AV
+ * region is NTSC-M ([0x2C5762], sub_000E6E80): darker, harder levels than a
+ * PAL console shows. The window shows the frame through the ramp too.
+ * Both modes: the console's own picture. */
+extern void sub_001038F0_gen(void);
+void xbox_FramebufferWindowSetGamma(const uint8_t ramp[768]);   /* xboxrecomp video_player.h */
+
+void sub_001038F0(void)
+{
+    uint32_t ramp = MEM32(g_esp + 8);
+    uint8_t r[768];
+    int i;
+
+    /* both modes: the console's DAC does this in either */
+    sub_001038F0_gen();
+    if (!ramp)
+        return;
+    for (i = 0; i < 768; i++)
+        r[i] = MEM8(ramp + (uint32_t)i);
+    xbox_FramebufferWindowSetGamma(r);
 }
 
 /* Return an override for the given Xbox VA, or NULL to fall through to the

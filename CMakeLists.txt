@@ -85,6 +85,9 @@ function(nightfire_add_exe name target)
         src/main.c
         src/recomp_manual.c
         src/manual_${target}.c
+        src/nf_settings.c
+        src/nf_keys.c
+        src/nf_pad.c
         src/nv2a_d3d11_backend.c
         ${gen_sources})
     target_include_directories(${name} PRIVATE

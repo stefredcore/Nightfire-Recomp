@@ -9,8 +9,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include "recomp_types.h"
 #include "recomp_funcs.h"
+#include "nf_pad.h"
+#include "nf_keys.h"
 
 typedef void (*recomp_func_t)(void);
 
@@ -117,6 +120,20 @@ static void race_menu_mouse(uint32_t pad);
 
 static void race_fov_apply(void);
 
+void xbox_InputSetPadFilter(void (*filter)(unsigned long port, unsigned short *buttons,
+                                           unsigned char analog[8]));   /* xboxrecomp xinput_xbox.h */
+static void race_pad_filter(unsigned long port, unsigned short *buttons, unsigned char analog[8]);
+
+/* The pause menu's driving controls (de_input below): shown, which, the
+ * chosen line, listening, and the pad's button heard. */
+static int s_de_edit, s_de_pad, s_de_focus, s_de_listen, s_de_pad_hit = -1;
+static unsigned s_de_pad_prev;
+static float s_de_hy;                    /* the tab's first text: our first line's height */
+static int de_input(uint32_t pad);
+static void de_pad_listen(unsigned short buttons, const unsigned char analog[8]);
+static int de_tab(void);
+static uint32_t de_str(int slot, const char *t);
+
 /* 60 Hz on a European disc (enhanced, NF_PAL60 from main.c): the driving
  * image has the console's PAL-60 mode of its own -- video mode 3, beside 1
  * NTSC and 2 PAL (0x2445AC, from its arguments "ntsc", "pal", "pal60";
@@ -140,6 +157,14 @@ void sub_00051B40(void)
     sub_00051B40_gen();
     if (!nf_enhanced())
         return;
+    {
+        static int filter_on;
+        if (!filter_on) {                   /* the next poll on, with pad.ini's buttons */
+            filter_on = 1;
+            nf_pad_load();
+            xbox_InputSetPadFilter(race_pad_filter);
+        }
+    }
     race_fov_apply();
     if (!dev || MEM32(dev + 0x18) != 0)
         return;
@@ -159,7 +184,7 @@ void sub_00051B40(void)
         MEMF(cur + 0x28) = 1.0f;
         MEMF(cur + 0x18) = 0.0f;
     }
-    if ((cur = MEM32(dev + 0xC)) != 0)
+    if ((cur = MEM32(dev + 0xC)) != 0 && !de_input(cur))
         race_menu_mouse(cur);
 }
 
@@ -369,6 +394,54 @@ void sub_000E0140(void)
     s_race_menu = self;
 }
 
+/* The controller's driving buttons (enhanced; pad.ini [driving], set in the
+ * main game's Settings > Controls): each action's button, the one drivecfg
+ * reads, pressed by the buttons named for it instead. On the real pad only,
+ * before mkb.ini's driving keys are merged in as pad buttons (the toolkit's
+ * pad filter), and not while the pause menu is up, so its A, B and D-pad
+ * stay. Start and the sticks are not in it. */
+static unsigned pad_btn(int b, unsigned short buttons, const unsigned char analog[8])
+{
+    unsigned bit = nf_pad_button(b)->bit;
+    return bit < 16 ? (buttons >> bit & 1u ? 255u : 0u) : analog[bit - 16];
+}
+
+static void pad_btn_put(int b, unsigned v, unsigned short *buttons, unsigned char analog[8])
+{
+    unsigned bit = nf_pad_button(b)->bit;
+
+    if (bit >= 16)
+        analog[bit - 16] = (unsigned char)(v > analog[bit - 16] ? v : analog[bit - 16]);
+    else if (v > 30)                        /* XBOX_ANALOG_BUTTON_THRESHOLD */
+        *buttons |= (unsigned short)(1u << bit);
+}
+
+static void race_pad_filter(unsigned long port, unsigned short *buttons, unsigned char analog[8])
+{
+    unsigned v[NF_PB_COUNT];
+    uint32_t m = s_race_menu;
+    int a, b, s;
+
+    (void)port;
+    if (s_de_listen && s_de_pad)
+        de_pad_listen(*buttons, analog);
+    if (m && MEM8(m + 0x2B0))
+        return;
+    for (b = 0; b < NF_PB_COUNT; b++)
+        v[b] = pad_btn(b, *buttons, analog);
+    for (a = 0; a < NF_PD_COUNT; a++) {     /* the actions' buttons let go ... */
+        unsigned bit = nf_pad_button(nf_pad_drive_target(a))->bit;
+        if (bit < 16)
+            *buttons &= (unsigned short)~(1u << bit);
+        else
+            analog[bit - 16] = 0;
+    }
+    for (a = 0; a < NF_PD_COUNT; a++)       /* ... and pressed by their own */
+        for (s = 0; s < NF_PAD_SLOTS; s++)
+            if ((b = nf_pad_pget(1, a, s)) >= 0)
+                pad_btn_put(nf_pad_drive_target(a), v[b], buttons, analog);
+}
+
 /* PC prompts, as in the main game (manual_main.c): while the keyboard and
  * mouse were used last, a button picture in a prompt gives way to the key
  * mkb.ini's [nightfire_driving] binds to that button, "(ENTER) Select", and
@@ -440,6 +513,21 @@ void sub_000E3AF0(void)
         return;
     }
     sub_000E3AF0_gen();
+    if (de_tab()) {                         /* the CONTROLS tab's legend: ours */
+        const char *l = NULL;
+        if (ret == 0xDEBE6)
+            l = s_de_edit ? "Change" : "Edit";
+        else if (s_de_edit && ret == 0xDEC42)
+            l = "Remove";
+        else if (s_de_edit && ret == 0xDEC6E)
+            l = "Back";
+        else if (s_de_edit && ret == 0xDEC9A)
+            l = "Cancel";
+        else if (s_de_edit && ret == 0xDECF2)
+            l = "Scroll";
+        if (l)
+            g_eax = de_str(22 + (ret == 0xDEBE6 ? 0 : 1 + (int)((ret - 0xDEC42) / 0x2C)), l);
+    }
     for (i = 0; i < sizeof legend / sizeof legend[0] && legend[i] != ret; i++)
         ;
     if (i == sizeof legend / sizeof legend[0] || !prompts_keys() || !menu || !(text = g_eax))
@@ -545,10 +633,38 @@ void sub_000DA1D0(void)
     MEM32(field) = prompt_blank(slot, s_line_picture, 0.0f);
 }
 
+static int de_drop(uint32_t ret, int legend);
+
+/* Also the CONTROLS tab's texts: the first (0xDDFEB, its "Y-Axis") gives
+ * our first line its height and the legend its first entry, A, labelled
+ * Edit (sub_000E3AF0; the entry's flag at the drawing's [esp+0x3F]); all of
+ * them dropped while ours show. */
 void sub_000D9AD0(void)
 {
-    if (nf_enhanced())
+    uint32_t ret = MEM32(g_esp);
+
+    if (nf_enhanced()) {
         line_picture_back();
+        if (ret == 0xDDFEB && de_tab()) {
+            /* The legend's entries, flags in the drawing's frame: A 0x3F,
+             * A again 0x2B, X 0x37, B 0x2A, Start 0x1A, left and right 0x19,
+             * up and down 0x1B. */
+            uint32_t f = g_esp + 4 + 0x18;
+            if (!s_de_edit)
+                s_de_hy = MEMF(g_esp + 12);
+            if (!s_de_edit) {
+                MEM8(f + 0x3F) = 1;         /* Edit */
+            } else {                        /* Change, Remove, Back, Scroll; listening: Cancel */
+                MEM8(f + 0x3F) = MEM8(f + 0x37) = MEM8(f + 0x2A) = MEM8(f + 0x1B) = (uint8_t)!s_de_listen;
+                MEM8(f + 0x1A) = (uint8_t)(s_de_listen != 0);
+                MEM8(f + 0x2B) = MEM8(f + 0x19) = 0;
+            }
+        }
+        if (de_drop(ret, 0)) {
+            g_esp += 4 + 0x18;
+            return;
+        }
+    }
     sub_000D9AD0_gen();
 }
 
@@ -557,6 +673,641 @@ void sub_000D98D0(void)
     if (nf_enhanced())
         line_picture_back();
     sub_000D98D0_gen();
+}
+
+/* ---- The pause menu's CONTROLS: the driving keys and buttons -------------
+ * As on foot (manual_main.c, pause_frame), enhanced: on the CONTROLS tab
+ * (+0x470 2, nothing asked, +0x454 clear) A -- the legend's first entry,
+ * labelled Edit here -- shows the keys of mouse and keyboard or the
+ * controller's buttons for driving (nf_keys / nf_pad page 1), edited in
+ * the tab: up and down choose (scrolled, round at the ends), left and right
+ * the binding in a row or, on the first line, which controls, A listens for
+ * a new one, X (on the controller) or Delete takes it away, B or Start goes
+ * back. Saved at once (mkb.ini read again, pad.ini, whose driving buttons
+ * race_pad_filter reads each poll).
+ *
+ * The menu draws in the frame it runs (sub_000DD340, ecx the menu): a text
+ * as font (sub_000D6EB0(menu+0x200)), size (sub_000D61E0, 0.9 the lines),
+ * colour ([ctx+0x50], 0x23F4CC the lines, 0x23F4D8 the other) and
+ * sub_000D6520(text, x, y) on the context at menu+0x18; the tab's pictures
+ * by sub_000D5A00 / D6D70 / D5F50 (the band +0x13C..+0x144 first, the
+ * scheme's arrows, the buttons' pictures +0x168..+0x194), its texts by
+ * sub_000D9AD0 (obj, x, y, colour, size, text) and its twelve lines, two
+ * columns 21 apart, by sub_000D6520 -- all called from 0xDDED6..0xDE426,
+ * whose calls are dropped while ours show (the band stays), their places
+ * kept for ours: the first line on the band (with the legend's left and
+ * right picture, sub_000D69A0(x, y, picture, 0) after sub_000D5A00), then
+ * six rows. The legend is the menu's own, its entries switched and named
+ * for ours (sub_000D9AD0, sub_000E3AF0). Input
+ * comes from the pad's channels at [dev+0x0C], where the keys of mkb.ini's
+ * driving layout are buttons already: read, then cleared, so the menu sees
+ * nothing while ours shows. */
+#define DE_ROWS 6
+#define DE_SLOTS 32
+#define DE_SLOT_SIZE 112
+
+extern void sub_000D6EB0(void);
+extern void sub_000D61E0(void);
+extern void sub_000D6520_gen(void);
+extern void sub_000D5A00_gen(void);
+extern void sub_000D69A0_gen(void);
+void mkb_capture_start(int on);                     /* xboxrecomp mkb_input.h */
+int mkb_capture_key(void);
+void mkb_reload(void);
+#define MKB_CAPTURE_WHEEL_UP   0x100
+#define MKB_CAPTURE_WHEEL_DOWN 0x101
+
+static int s_de_top, s_de_slot, s_de_quiet;
+static long s_de_listen_tick;
+static float s_de_lx, s_de_ly, s_de_rx;   /* the tab's places, this frame */
+static int s_de_lines, s_de_have;
+
+static uint32_t de_call(void (*fn)(void), uint32_t self, int n, const uint32_t *args)
+{
+    uint32_t sp = g_esp, eax = g_eax, ecx = g_ecx, edx = g_edx, r;
+    int i;
+
+    g_esp -= 4 * (uint32_t)(n + 1);
+    for (i = 0; i < n; i++)
+        MEM32(g_esp + 4 + 4 * i) = args[i];
+    MEM32(g_esp) = 0x000DE9E0;              /* inside the menu's drawing, past the tab's */
+    g_ecx = self;
+    fn();
+    r = g_eax;
+    g_esp = sp;
+    g_eax = eax;
+    g_ecx = ecx;
+    g_edx = edx;
+    return r;
+}
+
+static uint32_t de_f(float f)
+{
+    union { float f; uint32_t u; } v;
+    v.f = f;
+    return v.u;
+}
+
+/* Our texts in guest memory, a slot each, kept while drawn. */
+static uint32_t de_str(int slot, const char *t)
+{
+    static uint32_t mem;
+    static int failed;
+    uint32_t a;
+    int k;
+
+    if (!mem && !failed && !(mem = xbox_ContiguousAlloc(DE_SLOTS * DE_SLOT_SIZE, 16)))
+        failed = 1;
+    if (!mem || slot < 0 || slot >= DE_SLOTS)
+        return 0;
+    a = mem + (uint32_t)slot * DE_SLOT_SIZE;
+    for (k = 0; k < DE_SLOT_SIZE - 1 && t[k]; k++)
+        MEM8(a + (uint32_t)k) = (uint8_t)t[k];
+    MEM8(a + (uint32_t)k) = 0;
+    return a;
+}
+
+static const char *de_mkb_path(void)
+{
+    const char *p = getenv("RECOMP_MKB_INI");
+    return p && *p ? p : "mkb.ini";
+}
+
+static int de_tab(void)
+{
+    uint32_t m = s_race_menu;
+    return nf_enhanced() && m && MEM8(m + 0x2B0) && MEM32(m + 0x478) == 1 && MEM32(m + 0x470) == 2
+           && !MEM32(m + 0x484) && !MEM8(m + 0x454);
+}
+
+static int de_items(void)
+{
+    return s_de_pad ? nf_pad_rows(1) : nf_keys_rows(1);
+}
+
+static int de_count(int i)
+{
+    int c = 0;
+    if (!s_de_pad)
+        return nf_keys_count(1, i);
+    while (c < NF_PAD_SLOTS && nf_pad_pget(1, i, c) >= 0)
+        c++;
+    return c;
+}
+
+static const char *de_label(int row)
+{
+    int i = s_de_top + row - 1;
+    if (row == 0)
+        return s_de_pad ? "Controller" : "Mouse and keyboard";
+    if (i >= de_items())
+        return "";
+    return s_de_pad ? nf_pad_label(1, i) : nf_keys_row(1, i)->label;
+}
+
+static const char *de_value(int row)
+{
+    static char t[DE_SLOT_SIZE];
+    int i = s_de_top + row - 1, c, s, sel = row == s_de_focus;
+    size_t at = 0;
+
+    if (row == 0)
+        return "Driving";
+    if (i >= de_items())
+        return "";
+    if (s_de_listen && sel)
+        return s_de_pad ? "Press a button" : "Press a key";
+    c = de_count(i);
+    t[0] = 0;
+    for (s = 0; s < c || (sel && s == s_de_slot); s++) {
+        char k[48];
+        int on = sel && s == s_de_slot;
+        if (s_de_pad) {
+            const NfPadButton *b = nf_pad_button(nf_pad_pget(1, i, s));
+            snprintf(k, sizeof k, "%s", b ? b->label : " ");
+        } else {
+            nf_keys_label(nf_keys_get(1, i, s), k, sizeof k);
+        }
+        at += (size_t)snprintf(t + at, sizeof t - at, "%s%s%s%s", s ? "  " : "", on ? "[" : "", k[0] ? k : " ",
+                               on ? "]" : "");
+        if (at >= sizeof t)
+            break;
+    }
+    return t[0] ? t : "-";
+}
+
+static void de_keys_save(void)
+{
+    char *in = nf_keys_file_read(de_mkb_path()), *out;
+
+    if (!in)
+        return;
+    out = nf_keys_merge(in);
+    if (nf_keys_file_write(de_mkb_path(), out))
+        mkb_reload();                       /* in use from the next poll */
+    else
+        fprintf(stderr, "  [NF] could not write %s\n", de_mkb_path());
+    free(in);
+    free(out);
+}
+
+static void de_edit(int on)
+{
+    if (on) {
+        char *t = nf_keys_file_read(de_mkb_path());
+        nf_keys_parse(t ? t : "", -1);
+        free(t);
+        nf_pad_load();
+        s_de_top = s_de_slot = s_de_focus = 0;
+        s_de_listen = 0;
+        s_de_quiet = 1;                     /* the A that opened it, let go first */
+        mkb_capture_start(1);
+    } else {
+        s_de_listen = 0;
+        mkb_capture_start(0);
+    }
+    s_de_edit = on;
+}
+
+/* The binding chosen in a row taken away. */
+static void de_remove(void)
+{
+    int i = s_de_top + s_de_focus - 1;
+
+    if (s_de_focus < 1 || i >= de_items() || s_de_slot >= de_count(i))
+        return;
+    if (s_de_pad) {
+        nf_pad_pset(1, i, s_de_slot, -1);
+        nf_pad_save();
+    } else {
+        nf_keys_clear(1, i, s_de_slot);
+        de_keys_save();
+    }
+}
+
+static void de_move(int dir, int fresh)
+{
+    int n = de_items(), shown = n < DE_ROWS ? n : DE_ROWS, f = s_de_focus;
+
+    if (dir < 0) {
+        if (f == 0) {
+            if (!fresh)
+                return;
+            s_de_top = n - shown;
+            f = shown;
+        } else if (f == 1 && s_de_top > 0) {
+            s_de_top--;
+        } else {
+            f--;
+        }
+    } else {
+        if (f == shown && s_de_top + shown < n) {
+            s_de_top++;
+        } else if (f == shown) {
+            if (!fresh)
+                return;
+            s_de_top = 0;
+            f = 0;
+        } else {
+            f++;
+        }
+    }
+    s_de_focus = f;
+    s_de_slot = 0;
+}
+
+static void de_accept(void)
+{
+    if (s_de_focus == 0) {
+        s_de_pad ^= 1;
+        s_de_top = s_de_slot = 0;
+    } else if (s_de_top + s_de_focus - 1 < de_items()) {
+        s_de_listen = 1;
+        s_de_listen_tick = (long)(clock() * 1000 / CLOCKS_PER_SEC);
+        s_de_pad_hit = -1;
+        s_de_pad_prev = ~0u;                /* what is held now is no new button */
+    }
+}
+
+/* The line under the mouse (the menu's 640x480), -1 for none. */
+static int de_row_at(int x, int y)
+{
+    int n = de_items(), shown = n < DE_ROWS ? n : DE_ROWS, r;
+
+    if (!s_de_have || x < (int)s_de_lx - 30 || x > 560)
+        return -1;
+    if (y >= (int)s_de_hy - 4 && y < (int)s_de_hy + 20)
+        return 0;
+    for (r = 1; r <= shown; r++) {
+        float ry = s_de_ly + 21.0f * (float)(r - 1);
+        if (y >= (int)ry - 3 && y < (int)ry + 18)
+            return r;
+    }
+    return -1;
+}
+
+/* Each poll of pad 1 (sub_00051B40): 1 while ours takes the pad. */
+static int de_input(uint32_t pad)
+{
+    static const uint32_t ch[8] = { 0x30, 0x34, 0x38, 0x3C, 0x10, 0x14, 0x18, 0x40 };
+    static unsigned prev;
+    static int was, lx, ly, armed, on_ptr;
+    static long next;
+    unsigned now = 0, edge;
+    long t = (long)(clock() * 1000 / CLOCKS_PER_SEC);
+    int i, k, x, y, click = 0, any = 0;
+
+    if (!de_tab()) {
+        if (s_de_edit)
+            de_edit(0);
+        prev = 0;
+        return 0;
+    }
+    for (i = 0; i < 8; i++)
+        if (MEMF(pad + ch[i]) > 0.5f)
+            now |= 1u << i;
+    /* the keyboard's left and right are the left stick in the driving layout */
+    if (MEMF(pad + 0x00) < -0.5f)
+        now |= 1u << 2;
+    if (MEMF(pad + 0x00) > 0.5f)
+        now |= 1u << 3;
+    if (mkb_pointer_click())                /* the left button is A too: a click is where it lands */
+        now &= ~(1u << 4);
+    edge = now & ~prev;
+    prev = now;
+    if (!s_de_edit) {
+        if (edge & (1u << 4)) {             /* A: Edit */
+            MEMF(pad + 0x10) = 0.0f;
+            de_edit(1);
+            return 1;
+        }
+        return 0;
+    }
+    k = mkb_capture_key();
+    for (i = 0; i < 0x50; i += 4) {          /* the menu sees nothing of it */
+        any |= MEMF(pad + (uint32_t)i) > 0.5f || MEMF(pad + (uint32_t)i) < -0.5f;
+        MEMF(pad + (uint32_t)i) = 0.0f;
+    }
+    /* the pointer: shown once moved, a click on a line */
+    if (xbox_FramebufferWindowPointer(&x, &y)) {
+        int down = mkb_pointer_click();
+        if (race_squeeze() < 1.0f)
+            x = (int)(320.0f + (x - 320) / race_squeeze());
+        if (armed && (x != lx || y != ly))
+            on_ptr = 1;
+        lx = x;
+        ly = y;
+        armed = 1;
+        if (on_ptr) {
+            mkb_pointer_show();
+            click = down && !was;
+        }
+        was = down;
+    }
+    if (s_de_listen) {
+        int i2 = s_de_top + s_de_focus - 1, done = 0;
+        if (s_de_pad) {
+            if (s_de_pad_hit == -2 || (s_de_pad_hit == -1 && t - s_de_listen_tick > 8000))
+                done = 1;
+            else if (k == 0x2E)
+                nf_pad_pset(1, i2, s_de_slot, -1), nf_pad_save(), done = 1;
+            else if (s_de_pad_hit >= 0)
+                nf_pad_pset(1, i2, s_de_slot, s_de_pad_hit), nf_pad_save(), done = 1;
+        } else if (k == 0x1B || (!k && t - s_de_listen_tick > 8000)) {
+            done = 1;
+        } else if (k == 0x2E) {
+            nf_keys_clear(1, i2, s_de_slot);
+            de_keys_save();
+            done = 1;
+        } else if (k) {
+            const char *tok = k == MKB_CAPTURE_WHEEL_UP ? "wheelup" : k == MKB_CAPTURE_WHEEL_DOWN ? "wheeldown"
+                                                                                                  : nf_keys_vk_token((unsigned)k);
+            if (tok && !nf_keys_reserved(tok)) {
+                s_de_slot = nf_keys_take(1, i2, s_de_slot, tok);
+                de_keys_save();
+                done = 1;
+            }
+        }
+        if (done) {
+            s_de_listen = 0;
+            s_de_quiet = 1;
+        }
+        return 1;
+    }
+    if (s_de_quiet) {                       /* until the key or button that ended it is let go */
+        s_de_quiet = any || mkb_pointer_click();
+        prev = now;
+        return 1;
+    }
+    if (edge & ((1u << 5) | (1u << 7))) {   /* B, Start: back */
+        de_edit(0);
+        return 1;
+    }
+    if (edge & (1u << 6) || k == 0x2E)      /* X (the legend's), Delete */
+        de_remove();
+    if (now & 3u) {                         /* up, down: a press moves once, held it goes on */
+        int dir = now & 2u ? 1 : -1;
+        if (edge & 3u) {
+            de_move(dir, 1);
+            next = t + 400;
+        } else if (t - next >= 0) {
+            de_move(dir, 0);
+            next = t + 70;
+        }
+    }
+    if (edge & 0xCu) {                      /* left, right */
+        int dir = edge & 8u ? 1 : -1, i3 = s_de_top + s_de_focus - 1;
+        if (s_de_focus == 0) {
+            s_de_pad ^= 1;
+            s_de_top = s_de_slot = 0;
+        } else if (i3 < de_items()) {
+            int max = de_count(i3), lim = (s_de_pad ? NF_PAD_SLOTS : NF_KEY_SLOTS) - 1;
+            if (max > lim)
+                max = lim;
+            s_de_slot += dir;
+            if (s_de_slot < 0)
+                s_de_slot = 0;
+            if (s_de_slot > max)
+                s_de_slot = max;
+        }
+    }
+    if (edge & (1u << 4))                   /* A */
+        de_accept();
+    if (click) {                            /* a line: chosen; the chosen one, as A */
+        int r = de_row_at(x, y);
+        if (r >= 0 && r != s_de_focus) {
+            s_de_focus = r;
+            s_de_slot = 0;
+        } else if (r >= 0) {
+            de_accept();
+        }
+    }
+    return 1;
+}
+
+/* Pad 1's buttons while a driving button is listened for (the real pad, in
+ * the toolkit's filter): the first newly down, -2 for Start. */
+static void de_pad_listen(unsigned short buttons, const unsigned char analog[8])
+{
+    unsigned held = 0;
+    int b;
+
+    for (b = 0; b < NF_PB_COUNT; b++)
+        if (pad_btn(b, buttons, analog) > 30)
+            held |= 1u << b;
+    if (buttons & 0x10)
+        held |= 1u << 31;
+    if (s_de_pad_hit == -1) {
+        unsigned fresh = held & ~s_de_pad_prev;
+        if (fresh & (1u << 31))
+            s_de_pad_hit = -2;
+        else
+            for (b = 0; b < NF_PB_COUNT; b++)
+                if (fresh & (1u << b)) {
+                    s_de_pad_hit = b;
+                    break;
+                }
+    }
+    s_de_pad_prev = held;
+}
+
+static void de_text(uint32_t ctx, uint32_t font, float size, uint32_t colour, int slot, const char *t, float x,
+                    float y)
+{
+    uint32_t a[3], s = de_str(slot, t);
+
+    if (!s)
+        return;
+    a[0] = font;
+    de_call(sub_000D6EB0, ctx, 1, a);
+    a[0] = a[1] = de_f(size);
+    de_call(sub_000D61E0, ctx, 2, a);
+    MEM32(ctx + 0x50) = colour;
+    a[0] = s;
+    a[1] = de_f(x);
+    a[2] = de_f(y);
+    de_call(sub_000D6520_gen, ctx, 3, a);
+}
+
+static void de_draw(uint32_t menu)
+{
+    uint32_t ctx = MEM32(menu + 0x18), font = MEM32(menu + 0x200), cream = MEM32(0x23F4CC),
+             other = MEM32(0x23F4D8);
+    float size = MEMF(0x19FF14);
+    int r, n = de_items(), shown = n < DE_ROWS ? n : DE_ROWS;
+    uint32_t pic = MEM32(menu + 0x1FC);
+
+    if (!s_de_edit || !de_tab() || !ctx || !s_de_have)
+        return;
+    for (r = 0; r <= shown; r++) {
+        float y = r ? s_de_ly + 21.0f * (float)(r - 1) : s_de_hy;
+        uint32_t c = r == s_de_focus ? other : cream;
+        de_text(ctx, font, size, c, 2 * r, de_label(r), s_de_lx, y);
+        de_text(ctx, font, size, r ? c : cream, 2 * r + 1, de_value(r), s_de_rx, y);
+    }
+    if (pic) {                              /* left and right, as the legend draws it: which controls */
+        uint32_t a[4];
+        a[0] = pic;
+        de_call(sub_000D5A00_gen, ctx, 1, a);
+        a[0] = (uint32_t)(int)(s_de_lx - 28.0f);
+        a[1] = (uint32_t)(int)(s_de_hy - 1.0f);
+        a[2] = pic;
+        a[3] = 0;
+        de_call(sub_000D69A0_gen, ctx, 4, a);
+    }
+}
+
+/* The menu's drawing: ours after it, the tab's places taken as it draws. */
+extern void sub_000DD340_gen(void);
+
+void sub_000DD340(void)
+{
+    uint32_t menu = g_ecx;
+
+    if (!nf_enhanced()) {
+        sub_000DD340_gen();
+        return;
+    }
+    s_de_lines = 0;
+    sub_000DD340_gen();
+    de_draw(menu);
+}
+
+/* A call from the CONTROLS tab's drawing (or the legend's entries) dropped
+ * while ours shows: the callee's own `ret n`. */
+static int de_drop(uint32_t ret, int legend)
+{
+    if (!s_de_edit || !de_tab())
+        return 0;
+    (void)legend;
+    if (ret == 0xDDEFD || ret == 0xDDF0C || ret == 0xDDF39 || ret == 0xDDF48)   /* the band's ends */
+        return 1;
+    return ret >= 0xDDF49 && ret < 0xDE426;   /* past the band */
+}
+
+#define DE_DROP(n) do { g_esp += 4 + (n); return; } while (0)
+
+extern void sub_000D6D70_gen(void);
+extern void sub_000D5F50_gen(void);
+
+/* The band (drawn first: sub_000D5A00 then D6D70, each a picture: x +0x00,
+ * y +0x04, width +0x40, height +0x44, 42 high at y 140): +0x13C its left
+ * end (x 62, 9 wide), +0x140 its middle, +0x144 its round right end (x 551,
+ * 29 wide). While ours show, a square box as the main game's: the ends left
+ * out, the middle from the left end to the right one's edge, 27 high, for
+ * that draw only; its middle is our first line's. */
+#define DE_BAND_H 27.0f
+static uint32_t s_de_band;
+static float s_de_band_x, s_de_band_w, s_de_band_h;
+
+void sub_000D5A00(void)
+{
+    uint32_t ret = MEM32(g_esp), pic = MEM32(g_esp + 4);
+
+    if (!nf_enhanced()) {
+        sub_000D5A00_gen();
+        return;
+    }
+    if (de_drop(ret, 1))
+        DE_DROP(4);
+    if (s_de_edit && de_tab() && ret == 0xDDF1B && pic && !s_de_band && s_race_menu) {
+        uint32_t l = MEM32(s_race_menu + 0x13C), r = MEM32(s_race_menu + 0x144);
+        s_de_band = pic;
+        s_de_band_x = MEMF(pic + 0);
+        s_de_band_w = MEMF(pic + 0x40);
+        s_de_band_h = MEMF(pic + 0x44);
+        if (l && r) {
+            MEMF(pic + 0) = MEMF(l + 0);
+            MEMF(pic + 0x40) = MEMF(r + 0) + MEMF(r + 0x40) - MEMF(l + 0);
+        }
+        MEMF(pic + 0x44) = DE_BAND_H;
+        s_de_hy = MEMF(pic + 4) + DE_BAND_H * 0.5f - 8.0f;
+    }
+    sub_000D5A00_gen();
+}
+
+void sub_000D6D70(void)
+{
+    if (!nf_enhanced()) {
+        sub_000D6D70_gen();
+        return;
+    }
+    if (de_drop(MEM32(g_esp), 0))
+        DE_DROP(4);
+    sub_000D6D70_gen();
+    if (s_de_band) {                        /* its own size back */
+        MEMF(s_de_band + 0) = s_de_band_x;
+        MEMF(s_de_band + 0x40) = s_de_band_w;
+        MEMF(s_de_band + 0x44) = s_de_band_h;
+        s_de_band = 0;
+    }
+}
+
+void sub_000D5F50(void)
+{
+    if (!nf_enhanced()) {
+        sub_000D5F50_gen();
+        return;
+    }
+    if (de_drop(MEM32(g_esp), 0))
+        DE_DROP(4);
+    sub_000D5F50_gen();
+}
+
+void sub_000D69A0(void)
+{
+    if (!nf_enhanced()) {
+        sub_000D69A0_gen();
+        return;
+    }
+    if (de_drop(MEM32(g_esp), 1))
+        DE_DROP(16);
+    sub_000D69A0_gen();
+}
+
+/* The tab's lines (0xDE338 the left column, 0xDE409 the right) and the
+ * legend's labels (0xDEE2E): their places noted for ours. */
+void sub_000D6520(void)
+{
+    uint32_t ret = MEM32(g_esp);
+    float x = MEMF(g_esp + 8), y = MEMF(g_esp + 12);
+
+    if (nf_enhanced()) {
+        if (ret == 0xDE338 && s_de_lines++ == 0) {
+            s_de_lx = x;
+            s_de_ly = y;
+            s_de_have = 1;
+        }
+        if (ret == 0xDE409 && (s_de_lines & 0x100) == 0) {
+            s_de_rx = x;
+            s_de_lines |= 0x100;
+        }
+        if (de_drop(ret, 1))
+            DE_DROP(12);
+    }
+    sub_000D6520_gen();
+}
+
+/* The DAC's gamma ramp, as in the main game (manual_main.c, sub_001038F0):
+ * D3D's SetGammaRamp (sub_00165DE0: flags, then the ramp, 256 red, 256
+ * green, 256 blue); the window shows the frame through it for the next
+ * frame, as the console's DAC at the next vblank. */
+extern void sub_00165DE0_gen(void);
+void xbox_FramebufferWindowSetGamma(const uint8_t ramp[768]);   /* xboxrecomp video_player.h */
+
+void sub_00165DE0(void)
+{
+    uint32_t ramp = MEM32(g_esp + 8);
+    uint8_t r[768];
+    int i;
+
+    /* both modes: the console's DAC does this in either */
+    sub_00165DE0_gen();
+    if (!ramp)
+        return;
+    for (i = 0; i < 768; i++)
+        r[i] = MEM8(ramp + (uint32_t)i);
+    xbox_FramebufferWindowSetGamma(r);
 }
 
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
