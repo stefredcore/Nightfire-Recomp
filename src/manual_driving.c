@@ -52,10 +52,14 @@ static float s_last_pitch, s_last_yaw;
 
 /* The very first Paris Prelude, played before a profile exists, aims by
  * itself by design: the game hands it auto aim whatever a profile would say.
- * The mouse then aims no more than the stick may (it does not take the gun
- * over). Told by the launch data the main game passes (the handoff's
- * RECOMP_LAUNCH_DATA_FILE): +0x480 holds 999 there, a profile's slot
- * otherwise (measured: 999 on a first start, 2 with a profile). */
+ * The mouse then turns the view, but does not take the gun over from auto
+ * aim, and holds still while the camera zooms in on a target by itself:
+ * sub_000857D0 aims it at the object in [cam+0x150] for as long as one is
+ * there (eased in over [cam+0x174] frames, counted down in [cam+0x170]),
+ * however soon a shot ends it. Told by the launch data the main game passes
+ * (the handoff's RECOMP_LAUNCH_DATA_FILE): +0x480 holds 999 there, a
+ * profile's slot otherwise (measured: 999 on a first start, 2 with a
+ * profile). */
 static int race_autoaim_forced(void)
 {
     static int v = -1;
@@ -83,15 +87,11 @@ void sub_00083190(void)
         return;
     }
     s_gun_frame = s_input_frame;
-    if (race_autoaim_forced()) {
-        mkb_mouse_look(&dyaw, &dpitch);     /* the counts are dropped */
+    if (!mkb_mouse_look(&dyaw, &dpitch) || race_autoaim_forced()) {
         s_mouse_leads = 0;
-        sub_00083190_gen();
-        return;
-    }
-    if (!mkb_mouse_look(&dyaw, &dpitch))
-        s_mouse_leads = 0;
-    else if (dyaw != 0.0 || dpitch != 0.0)
+        if (race_autoaim_forced() && MEM32(cam + 0x150))
+            dyaw = dpitch = 0.0;   /* zoomed in on a target: the counts are dropped */
+    } else if (dyaw != 0.0 || dpitch != 0.0)
         s_mouse_leads = 1;
     if (pitch && yaw) {
         if (s_mouse_leads && cam == s_last_cam) {
