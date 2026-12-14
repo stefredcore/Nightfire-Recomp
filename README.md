@@ -22,6 +22,7 @@ translated to C and built on your own PC from your own disc. This is not an emul
 - Launcher for video settings and easy updates
 - Easy-to-use installer that brings everything it needs
 - Original mode to play the game as it was on the console
+- Split-Screen multiplayer
   
 <h2>What you need</h2>
 
