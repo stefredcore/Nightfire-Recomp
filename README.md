@@ -13,6 +13,8 @@ translated to C and built on your own PC from your own disc. This is not an emul
 - 16:9 widescreen and 21:9 ultrawide
 - Optional 60 Hz for the PAL version
 - Up to 16x anisotropic filtering
+- FOV Slider
+- Highly accurate to the original Xbox
 - Colors matched to real PAL and NTSC consoles
 - Full mouse and keyboard support with direct mouse look
 - Controller support with custom button mapping
