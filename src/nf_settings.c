@@ -138,7 +138,7 @@ static int shape_get(void)
 
 /* ---- The rows --------------------------------------------------------- */
 
-enum { R_PICTURE, R_RES, R_FULL, R_VSYNC, R_HZ, R_ANISO, R_FLICKER, R_DRVAA, R_COUNT };
+enum { R_PICTURE, R_RES, R_FULL, R_VSYNC, R_HZ, R_ANISO, R_FLICKER, R_DRVAA, R_FOV, R_COUNT };
 
 static const struct { const char *label, *desc; } k_rows[R_COUNT] = {
     { "Aspect Ratio", "Original framing is 4:3." },
@@ -149,8 +149,21 @@ static const struct { const char *label, *desc; } k_rows[R_COUNT] = {
     { "Anisotropic Filtering", "Sharpens surfaces viewed at an angle." },
     { "Flicker Filter", "Softens the picture." },
     { "Driving Anti-Aliasing", "Original console anti-aliasing for driving missions." },
+    { "Field of View", "From 60 to 120. Original is 75." },
 };
 static const int k_aniso[] = { 1, 2, 4, 8, 16 };
+
+/* Field of View: first-person play in the main game, horizontal degrees of
+ * a 4:3 picture (manual_main.c nf_fov), in steps of 5. 75 is the console's. */
+#define FOV_MIN  60
+#define FOV_MAX  120
+#define FOV_GAME 75
+
+static int fov_get(void)
+{
+    int v = ini_int("FieldOfView", FOV_GAME);
+    return v >= FOV_MIN && v <= FOV_MAX ? v : FOV_GAME;
+}
 
 /* A European disc (src/main.c sets RECOMP_CONSOLE_REGION from it): only
  * there is Refresh Rate a choice. The North-American game runs at 60 Hz
@@ -206,6 +219,10 @@ const char *nf_settings_value(int row)
         return ini_int("FlickerFilter", 0) ? "On" : "Off";
     case R_DRVAA:
         return ini_int("DrivingAA", 0) ? "On" : "Off";
+    case R_FOV:
+        v = fov_get();
+        snprintf(t, sizeof t, v == FOV_GAME ? "%d (Original)" : "%d", v);
+        return t;
     }
     return "";
 }
@@ -252,6 +269,10 @@ void nf_settings_step(int row, int dir)
         break;
     case R_DRVAA:
         ini_set_int("DrivingAA", !ini_int("DrivingAA", 0));
+        break;
+    case R_FOV:                         /* stops at either end */
+        v = fov_get() + 5 * dir;
+        ini_set_int("FieldOfView", v < FOV_MIN ? FOV_MIN : v > FOV_MAX ? FOV_MAX : v);
         break;
     }
 }
@@ -323,6 +344,10 @@ void nf_settings_apply(int row)
         break;
     case R_DRVAA:
         env_put("RECOMP_GPUBE_NO_AA", ini_int("DrivingAA", 0) ? "" : "1");
+        break;
+    case R_FOV:                         /* the next frame's camera takes it */
+        snprintf(t, sizeof t, "%d", fov_get());
+        env_put("NF_FOV", t);
         break;
     case R_HZ:                          /* a European disc only, as src/main.c */
         if (pal_disc()) {

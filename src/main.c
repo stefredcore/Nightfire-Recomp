@@ -919,6 +919,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
             snprintf(v, sizeof v, "RECOMP_GPUBE_ANISO=%d", an);
             _putenv(v);
         }
+        /* Field of View: first-person play in the main game (manual_main.c,
+         * nf_fov); 75, the default, is the console's. */
+        if (!getenv("NF_FOV") && have) {
+            snprintf(v, sizeof v, "NF_FOV=%d", nf_ini_int(path, "FieldOfView", "FieldOfView", 75));
+            _putenv(v);
+        }
         if (!getenv("RECOMP_FLICKER_FILTER")) {
             int fl = have ? (int)nf_ini_int(path, "FlickerFilter", "Flimmerfilter", 0) : 0;
             _putenv(fl ? "RECOMP_FLICKER_FILTER=1" : "RECOMP_FLICKER_FILTER=0");

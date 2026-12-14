@@ -971,12 +971,21 @@ static float display_ultrawide(void)
  * early, the shape is already widened -- is left alone. */
 extern void sub_00025190_gen(void);
 
+/* The angle the title gave each player's camera (sub_00025190's second
+ * argument, vertical, in radians), 0 until it has: what Field of View widens,
+ * and what the camera gets back where the setting does not apply. */
+static float s_fov_game[4];
+
 void sub_00025190(void)
 {
-    uint32_t cam = MEM32(0x1F661C + (uint32_t)MEM16(g_esp + 4) * 4);
+    uint32_t index = (uint32_t)MEM16(g_esp + 4);
+    uint32_t cam = MEM32(0x1F661C + index * 4);
+    float angle = MEMF(g_esp + 8);
     float k, v;
 
     sub_00025190_gen();
+    if (index < 4 && cam && MEMF(cam + 0x104) == angle)
+        s_fov_game[index] = angle;
     if (!nf_enhanced() || !cam || !(display_ultrawide() > 0.0f))
         return;
     v = MEMF(cam + 0x100);
@@ -1009,10 +1018,277 @@ static void display_changed(void)
     MEM32(0x1F6610) = wide;
     for (i = 0; i < 9; i++)
         if ((cam = MEM32(0x1F661C + i * 4)) != 0 && MEM32(cam + 0x104)) {
+            /* the title's angle, not one Field of View widened */
             uint32_t a[2] = { i, MEM32(cam + 0x104) };
+            if (i < 4 && s_fov_game[i] != 0.0f)
+                memcpy(&a[1], &s_fov_game[i], 4);
             guest_call(sub_00025190, 2, a);
         }
     nf_backend_display_changed();
+}
+
+/* Field of View (enhanced; nightfire.ini [Graphics] FieldOfView, which
+ * src/main.c puts in NF_FOV): the horizontal angle of a 4:3 picture, in
+ * degrees, while a player looks through the eyes of the character. The title's is 75 --
+ * the 60 degrees vertical it gives its cameras, as horizontal degrees at
+ * 4:3 -- and 75 changes nothing. Widescreen and ultrawide widen it from
+ * there as they widen the title's. The zoom (+0xF4 not 1), cutscenes and
+ * every other camera keep the title's angle. */
+#define NF_GAME_FOV 75
+
+int nf_fov(void)
+{
+    const char *e = getenv("NF_FOV");
+    int v = e ? atoi(e) : NF_GAME_FOV;
+    return v >= 60 && v <= 120 ? v : NF_GAME_FOV;
+}
+
+/* The camera's angle (+0x104) and the two scales the title made from it
+ * (+0xEC, +0xF0: the cotangent of half the angle, as sub_00025190 sets
+ * them, each times its own shape), from one angle to another. */
+static void fov_set(uint32_t view, float angle)
+{
+    float now = MEMF(view + 0x104), k;
+
+    if (now == angle || !(now > 0.0f) || !(angle > 0.0f))
+        return;
+    k = tanf(now * 0.5f) / tanf(angle * 0.5f);
+    MEMF(view + 0xEC) *= k;
+    MEMF(view + 0xF0) *= k;
+    MEMF(view + 0x104) = angle;
+}
+
+/* A player's camera, each frame (sub_000A8A60, player): the controller at
+ * +0xBC, its view index at +0x8DE, its camera at +0x8E0 -- 0 and 0xE are
+ * the player's own eyes (the same case of the camera's switch). The angle is
+ * set after the title has placed the camera; the projection is made from it
+ * when the frame is drawn (sub_000DD950). */
+extern void sub_000A8A60_gen(void);
+static void fp_note(int idx, uint32_t player, uint32_t model, float scene, float game);
+
+void sub_000A8A60(void)
+{
+    uint32_t player = MEM32(g_esp + 4), ctrl, view;
+    int idx, fov;
+    uint8_t mode;
+    float want;
+
+    sub_000A8A60_gen();
+    if (!nf_enhanced() || !player || !(ctrl = MEM32(player + 0xBC)))
+        return;
+    idx = (int8_t)MEM8(ctrl + 0x8DE);
+    if (idx < 0 || idx > 3 || !(view = MEM32(0x1F661C + (uint32_t)idx * 4))
+            || !(s_fov_game[idx] > 0.0f))
+        return;
+    want = s_fov_game[idx];
+    mode = MEM8(ctrl + 0x8E0);
+    fov = nf_fov();
+    if (fov != NF_GAME_FOV && (mode == 0 || mode == 0xE) && MEMF(view + 0xF4) == 1.0f) {
+        const float half_game = (float)NF_GAME_FOV * 0.5f * 3.14159265f / 180.0f;
+        float s = tanf((float)fov * 0.5f * 3.14159265f / 180.0f) / tanf(half_game);
+        want = 2.0f * atanf(tanf(want * 0.5f) * s);
+    }
+    fov_set(view, want);
+    fp_note(idx, want != s_fov_game[idx] ? player : 0, MEM32(ctrl + 0x778), want, s_fov_game[idx]);
+}
+
+/* The Field of View leaves the hands and the weapon as they are on the
+ * console: the first-person model ([controller+0x778]) is drawn with the
+ * title's own angle, the rest of the picture with the player's. What is placed
+ * at the model's bones while the game plays -- shells, the muzzle flash,
+ * tracers -- is drawn with the player's angle, so its place is moved to where
+ * the weapon shows it. Only while a camera is widened (fp_note). */
+static struct {
+    uint32_t player, model;
+    float scene, game;              /* vertical angles, radians */
+} s_fp[4];
+static int s_fp_drawing;
+
+static void fp_note(int idx, uint32_t player, uint32_t model, float scene, float game)
+{
+    s_fp[idx].player = player;
+    s_fp[idx].model = player ? model : 0;
+    s_fp[idx].scene = scene;
+    s_fp[idx].game = game;
+}
+
+/* Which view's first-person model an object is, or one of its parts
+ * (the model's animation at +0xB8: its rig at +0x74 with the count of parts
+ * at +0x29, the parts at +0xA0, as sub_00011920 reads them); -1 if none. */
+static int fp_owner(uint32_t obj)
+{
+    int i;
+    uint32_t j, n, anim, rig, parts;
+
+    if (!obj)
+        return -1;
+    for (i = 0; i < 4; i++) {
+        uint32_t model = s_fp[i].model;
+        if (!model)
+            continue;
+        if (obj == model)
+            return i;
+        if (!(anim = MEM32(model + 0xB8)) || !(rig = MEM32(anim + 0x74))
+                || !(parts = MEM32(anim + 0xA0)))
+            continue;
+        n = MEM8(rig + 0x29);
+        for (j = 0; j < n; j++)
+            if (MEM32(parts + j * 4) == obj)
+                return i;
+    }
+    return -1;
+}
+
+static uint32_t f2u(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+/* The projection as sub_000DD950 makes it, here with another angle: the
+ * matrix (sub_000E84A0: out, shape, 0, degrees, near 0.01, far 3000), set
+ * (sub_000E3AA0) and put together with the camera again (sub_000E4E80 with
+ * the camera's own matrix). Radians to degrees by the title's own factor. */
+static void fp_projection(uint32_t view, float angle)
+{
+    uint32_t sp = g_esp, out, a[6];
+
+    g_esp -= 0x80;
+    out = g_esp + 0x20;
+    a[0] = out;
+    a[1] = MEM32(view + 0x100);
+    a[2] = 0;
+    a[3] = f2u(angle / MEMF(view + 0xF4) * MEMF(0x161D90));
+    a[4] = 0x3C23D70A;
+    a[5] = 0x453B8000;
+    guest_call(sub_000E84A0, 6, a);
+    guest_call(sub_000E3AA0, 1, &out);
+    a[0] = 0x2FF16C;
+    guest_call(sub_000E4E80, 1, a);
+    g_esp = sp;
+}
+
+/* The three that draw a model (object, view): the first-person model with
+ * the title's angle, then the projection of the frame as it was -- the
+ * matrix sub_000E3AA0 was given (0x2FF0EC) set again, as the title sets it. */
+static void fp_draw(void (*gen)(void))
+{
+    uint32_t obj = MEM32(g_esp + 4), view, sp, saved, k, keep[16];
+    int i;
+
+    if (s_fp_drawing || (i = fp_owner(obj)) < 0
+            || !(view = MEM32(0x1F661C + (uint32_t)i * 4))
+            || MEMF(view + 0x104) != s_fp[i].scene) {
+        gen();
+        return;
+    }
+    for (k = 0; k < 16; k++)
+        keep[k] = MEM32(0x2FF0EC + 4 * k);
+    fp_projection(view, s_fp[i].game);
+    s_fp_drawing = 1;
+    gen();
+    s_fp_drawing = 0;
+    /* Below the stack only now: what the model's drawing used is free. */
+    sp = g_esp;
+    g_esp -= 0x80;
+    saved = g_esp + 0x20;
+    for (k = 0; k < 16; k++)
+        MEM32(saved + 4 * k) = keep[k];
+    guest_call(sub_000E3AA0, 1, &saved);
+    k = 0x2FF16C;
+    guest_call(sub_000E4E80, 1, &k);
+    g_esp = sp;
+}
+
+extern void sub_000DA750_gen(void);
+extern void sub_00068930_gen(void);
+extern void sub_00016C20_gen(void);
+void sub_000DA750(void)
+{
+    if (nf_enhanced()) fp_draw(sub_000DA750_gen); else sub_000DA750_gen();
+}
+void sub_00068930(void)
+{
+    if (nf_enhanced()) fp_draw(sub_00068930_gen); else sub_00068930_gen();
+}
+void sub_00016C20(void)
+{
+    if (nf_enhanced()) fp_draw(sub_00016C20_gen); else sub_00016C20_gen();
+}
+
+/* A point moved, around the player's eyes, as far sideways and up as the
+ * narrower angle shows it: k = tan(scene/2) / tan(game/2). */
+static void fp_squash(const float eye[3], const float r[3], const float u[3],
+                      float k, uint32_t v)
+{
+    float d[3], x, y;
+    int c;
+
+    for (c = 0; c < 3; c++)
+        d[c] = MEMF(v + 4 * c) - eye[c];
+    x = d[0] * r[0] + d[1] * r[1] + d[2] * r[2];
+    y = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+    for (c = 0; c < 3; c++)
+        MEMF(v + 4 * c) += (k - 1.0f) * (r[c] * x + u[c] * y);
+}
+
+/* A bone's place (object, bone, part, position out, matrix out; the matrix
+ * 0x3C bytes, rows 16 apart, its place at +0x30). While the game plays, not
+ * while the model is drawn. The eyes: their place by sub_000A89A0 (out,
+ * player, 0); their axes the player's (+0x70) turned by the pitch
+ * ([controller+0x838], quarter turns, upward negative), as sub_000D67B0
+ * and sub_000D6D20 make them. */
+extern void sub_00013070_gen(void);
+
+void sub_00013070(void)
+{
+    uint32_t obj = MEM32(g_esp + 4), pos = MEM32(g_esp + 16), mat = MEM32(g_esp + 20);
+    uint32_t player, ctrl, sp, out, m;
+    float eye[3], r[3], u[3], k, a, ca, sa;
+    int i, c;
+
+    sub_00013070_gen();
+    if (s_fp_drawing || !nf_enhanced() || (i = fp_owner(obj)) < 0
+            || !(player = s_fp[i].player) || !(ctrl = MEM32(player + 0xBC)))
+        return;
+    k = tanf(s_fp[i].scene * 0.5f) / tanf(s_fp[i].game * 0.5f);
+    if (!(k > 0.0f) || k == 1.0f)
+        return;
+    sp = g_esp;
+    g_esp -= 0x40;
+    out = g_esp + 0x20;
+    {
+        uint32_t a3[3] = { out, player, 0 };
+        guest_call(sub_000A89A0, 3, a3);
+    }
+    for (c = 0; c < 3; c++)
+        eye[c] = MEMF(out + 4 * c);
+    g_esp = sp;
+    a = -MEMF(ctrl + 0x838) * 1.5707964f;
+    ca = cosf(a);
+    sa = sinf(a);
+    m = player + 0x70;
+    for (c = 0; c < 3; c++) {
+        r[c] = MEMF(m + 4 * c);
+        u[c] = ca * MEMF(m + 0x10 + 4 * c) + sa * MEMF(m + 0x20 + 4 * c);
+    }
+    /* The place only: the axes stay the title's, as what flies off from
+     * the bone (a shell) takes its way from them. */
+    if (mat)
+        fp_squash(eye, r, u, k, mat + 0x30);
+    if (pos && pos != mat + 0x30)
+        fp_squash(eye, r, u, k, pos);
+}
+
+/* A map loads (sub_00070A40): no first-person model is known any more. */
+extern void sub_00070A40_gen(void);
+
+void sub_00070A40(void)
+{
+    if (nf_enhanced())
+        memset(s_fp, 0, sizeof s_fp);
+    sub_00070A40_gen();
 }
 
 /* Refresh Rate changed on the settings page (enhanced, a European disc;
@@ -1347,8 +1623,8 @@ static int menu_frontend_open(void)
 #define NF_QUIT_ID 0x1000F001u
 #define NF_QUIT_STRING 0x391u     /* the game's own "Quit" */
 #define NF_ROW_ID  0x1000F010u   /* the settings page's rows, + row */
-#define NF_ROWS    9             /* the settings and Controls, or the keys' page and eight keys */
-#define NF_ROW_Y(r) (104 + 28 * (r))
+#define NF_ROWS    10            /* the settings and Controls, or the keys' page and nine keys */
+#define NF_ROW_Y(r) (104 + 25 * (r))   /* the last row where the ninth was at 28 apart */
 #define NF_MAIN_MENU 0x40000002u
 #define NF_AO_MENU   0x4000002Du /* Advanced Options */
 #define NF_EDIT_BOND 0x4000001Du
@@ -1547,7 +1823,7 @@ static void main_buttons_frame(void)
  * The layout file has no page of ours and menus come only from it, so the
  * settings use Advanced Options' page (0x4000002D: a title, rows of a name
  * at x 54 and a value chooser at x 348, 32 apart from y 104, a description,
- * the button bar). Its rows get nine more, 28 apart, made from its own
+ * the button bar). Its rows get ten more, 25 apart, made from its own
  * definitions, hidden (+0x7A 5, as the pause menu hides its other tabs'
  * panels). Opened from Settings, the page shows ours and hides its own and
  * its title says Settings; leaving it then goes back to the main menu. The
