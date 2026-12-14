@@ -3439,6 +3439,42 @@ static const float *hud_inputs(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
     return buf;
 }
 
+/* The driving image's anti-aliasing resolve. At the start of each frame the
+ * title copies the frame before -- its 1280x480 surface, two samples a pixel
+ * -- into a 640x480 one through texture stage 0 with a convolution kernel, in
+ * a two-instruction program that writes only oPos and oT0, under combiners
+ * that pass on v0 (stage 0: spare0 = v0 * 1, the final combiner spare0). The
+ * console's copy holds the picture: the nitro's trail blends it back over the
+ * next frame at 75% (Paris Prelude, before the big jump). Here v0 is the
+ * unwritten oD0's (0, 0, 0, 1), and the copy came out black, the trail with
+ * it: the picture three quarters black. Such a batch -- a kernel on stage 0,
+ * combiners reading only v0, a program that never writes oD0 -- takes
+ * texture 0 in v0's place. */
+static int prog_writes(const Nv2aProgramBatch *pb, uint32_t out)
+{
+    uint32_t i;
+    for (i = 0; i < pb->length; i++) {
+        const uint32_t *w = pb->program[i];
+        if (vfld(w, 3, 11, 1) && vfld(w, 3, 3, 8) == out && vfld(w, 3, 12, 4))
+            return 1;
+    }
+    return 0;
+}
+
+static const Nv2aCombiner *resolve_combiner(const Nv2aBatch *b, Nv2aCombiner *own)
+{
+    const Nv2aCombiner *rc = b->combiner;
+
+    if (!(b->stage_valid & 1) || !(b->stage[0].filter & 0xE000u) || !b->program
+            || (rc->control & 0xFF) != 1 || rc->color_icw[0] != 0x04200000u
+            || rc->alpha_icw[0] != 0x14200000u || prog_writes(b->program, 3))
+        return rc;
+    *own = *rc;
+    own->color_icw[0] = 0x08200000u;            /* t0 * 1 */
+    own->alpha_icw[0] = 0x18200000u;
+    return own;
+}
+
 static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
 {
     const Nv2aProgramBatch *pb = b->program;
@@ -3493,7 +3529,12 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
         s_prog_last_ok = 1;
     }
 
-    full_consts(b, &f, srv2, srvc, smp);
+    {
+        Nv2aBatch rb = *b;
+        Nv2aCombiner own;
+        rb.combiner = resolve_combiner(b, &own);
+        full_consts(&rb, &f, srv2, srvc, smp);
+    }
     fill_vp_alpha(&k, rs);
     wbuf_fill(&k, rs, b);
     upload_cb(s_cb, &k, sizeof k);
