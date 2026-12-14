@@ -4,8 +4,7 @@
  * The executor (xboxrecomp src/kernel/nv2a_pb_exec.c) decodes the title's GPU
  * work and, by default, rasterises it on the CPU. That is what holds 3D scenes
  * to a few frames per second. Registered with nv2a_backend_register(), this
- * file draws the same triangles on the host GPU instead; the executor still
- * transforms the vertices.
+ * file draws the same triangles on the host GPU instead.
  *
  * Coherence with guest memory is kept at surface granularity rather than per
  * draw. A colour surface lives in a GPU render target while it is the one
@@ -19,10 +18,10 @@
  * guest memory still gets and gives every surface at the title's size, the
  * window gets the large one.
  *
- * Not done yet (the CPU rasteriser does them, this does not):
- *   - register combiners and texture stages 1-3 (nv2a_backend.h does not pass
- *     them on): stage 0 is modulated with the diffuse colour;
- *   - occlusion counts (zpass) and swizzled render targets.
+ * Register combiners, all four texture stages, fog and swizzled render
+ * targets are drawn here; vertex programs run on the GPU too (prog_hlsl),
+ * while fixed-function batches arrive transformed by the executor. Visibility
+ * tests are counted with an occlusion query (be_zpass).
  * Culling is off, as it is on the CPU rasteriser.
  *
  * Everything runs on the NV2A poll thread, one call at a time.
@@ -3991,9 +3990,88 @@ static int be_window_frame(uint32_t fb_va, uint32_t pitch, XboxFramebufferGpuFra
     return 1;
 }
 
+/* ---- Visibility tests --------------------------------------------------- */
+
+#ifdef NV2A_BACKEND_HAS_ZPASS
+/* The pixels a visibility test lets through (Nv2aBackend.zpass), counted by
+ * an occlusion query around the draws made while counting is on. The driving
+ * image's sun flare is what uses them: it shows when more than 256 of its
+ * test pixels pass (sub_0009E540), so with no count it never showed. A report
+ * waits for the GPU, a few times a frame at most. The query counts the
+ * surface as drawn; the report is in the title's pixels. */
+static ID3D11Query *s_zq;
+static int s_zq_want;      /* counting is on (SET_ZPASS_PIXEL_COUNT_ENABLE) */
+static int s_zq_on;        /* the query is begun */
+static double s_zq_sum;    /* title's pixels since the last CLEAR */
+
+static void zq_end(void)
+{
+    UINT64 n = 0;
+    HRESULT hr;
+
+    if (!s_zq_on)
+        return;
+    s_zq_on = 0;
+    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_zq);
+    while ((hr = ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)s_zq,
+                                             &n, sizeof n, 0)) == S_FALSE)
+        YieldProcessor();
+    if (hr != S_OK)
+        return;
+    if (s_cur_rt && s_cur_rt->tw && s_cur_rt->th)
+        s_zq_sum += (double)n * ((double)s_cur_rt->w * s_cur_rt->h)
+                              / ((double)s_cur_rt->tw * s_cur_rt->th);
+    else
+        s_zq_sum += (double)n;
+}
+
+static void zq_begin(void)
+{
+    if (s_zq_on || !s_ready)
+        return;
+    if (!s_zq) {
+        D3D11_QUERY_DESC qd = { D3D11_QUERY_OCCLUSION, 0 };
+        if (FAILED(ID3D11Device_CreateQuery(s_dev, &qd, &s_zq)))
+            return;
+    }
+    ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)s_zq);
+    s_zq_on = 1;
+}
+
+static uint32_t be_zpass(int op)
+{
+    switch (op) {
+    case NV2A_ZPASS_CLEAR:
+        zq_end();
+        s_zq_sum = 0.0;
+        if (s_zq_want)
+            zq_begin();
+        break;
+    case NV2A_ZPASS_ON:
+        s_zq_want = 1;
+        zq_begin();
+        break;
+    case NV2A_ZPASS_OFF:
+        s_zq_want = 0;
+        zq_end();
+        break;
+    case NV2A_ZPASS_REPORT:
+        zq_end();
+        if (s_zq_want)
+            zq_begin();
+        return (uint32_t)(s_zq_sum + 0.5);
+    }
+    return 0;
+}
+#endif
+
 /* Vertex programs run here unless RECOMP_GPU_VSH=0 (the executor asks). */
 static const Nv2aBackend s_backend = { be_clear, be_draw, be_flip, be_sync,
-                                       NV2A_BACKEND_CAP_PROGRAM };
+                                       NV2A_BACKEND_CAP_PROGRAM
+#ifdef NV2A_BACKEND_HAS_ZPASS
+                                       , be_zpass
+#endif
+                                     };
 
 void nightfire_gpu_backend_register(void)
 {
