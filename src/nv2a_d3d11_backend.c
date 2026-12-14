@@ -1089,6 +1089,14 @@ static void rt_queue(Rt *r)
                                      (ID3D11Resource *)(r->big ? r->lo : r->tex));
     r->dirty = 0;
     r->pending = 1;
+    /* On its way now, as the console's GPU works through the pushbuffer as it
+     * comes: D3D11 holds commands back until something needs them, so the
+     * drawing and this copy only started when rt_complete read the copy out,
+     * and rt_complete then waited for all of it. Two thirds less waiting
+     * there in the driving missions. Not for rt_download, which reads the
+     * copy out at once. */
+    if (!s_wb_force)
+        ID3D11DeviceContext_Flush(s_ctx);
 }
 
 static void rt_complete(Rt *r)
