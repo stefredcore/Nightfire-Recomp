@@ -109,13 +109,101 @@ void sub_00083190(void)
     }
 }
 
-/* Firing: on the gun the title fires with the right trigger, which drives
- * the gas pedal everywhere else (and the A button fires there). mkb.ini's
- * +attack (the mouse's left button) therefore presses the right trigger only
- * while the gun camera runs. sub_00051B40 copies a pad's state into the
- * device's axes at [dev+0x0C]: four sticks, then the eight analog buttons
- * (A, B, X, Y, black, white, left and right trigger) as 0..1, the right
- * trigger at +0x2C. */
+/* The keys on the gun. The gun passages read the pad through a layout of
+ * their own (race.viv's data\Control\povcfg0-7.def, one per controller
+ * scheme), not drivecfg.def's: no gas, brake or gadget there, and the same
+ * button means another thing from scheme to scheme -- A reloads in most, the
+ * D-pad and B switch guns in some and zoom in others. mkb.ini's driving keys
+ * press the car's buttons, so on the gun they keep their meaning, not their
+ * button: while the gun camera runs, the buttons that only the keys pressed
+ * are let go, and each key's action presses the button the scheme in use
+ * gives that action -- fire (+attack), scope (+attack2), the previous and
+ * next weapon (white and black, as in drivecfg.def: TOGGLESECONDARYUP and
+ * DOWN) and look back (the gun turns round, CAMSPIN). The pad keeps its own
+ * buttons; Start stays the pause. Only once the gun's layout is in (for its
+ * first frames the camera runs on the car's, which has the gas) and not
+ * under a menu.
+ *
+ * sub_00051B40 copies a pad's state into the device's channels at
+ * [dev+0x0C], 4 bytes each: the four sticks, the eight analog buttons (A, B,
+ * X, Y, black, white, left and right trigger) as 0..1, then the digital ones
+ * in the pad's bit order (D-pad up, down, left, right, start, back, the left
+ * and right thumb). The layout in use is the input manager's (0x1E45A0, its
+ * per-port tables at +0x48, the port at 0x244520; sub_00051100): a count and
+ * a list of channels 0x3C long, each a count and a list (+8) of triggers 0xC
+ * long whose action id sits at +8. */
+#define RACE_CHANNELS 20
+
+static volatile unsigned short s_real_buttons;   /* race_pad_filter's last, port 0 */
+static volatile unsigned char s_real_analog[8];
+static volatile clock_t s_real_when;
+static uint32_t s_race_menu;                      /* below: the in-race menus' object */
+
+static int race_action_channel(int action)
+{
+    uint32_t port = MEM32(0x244520), map, list, c, t, n;
+    int best = -1, fewest = 1 << 30;
+
+    if (port >= 16 || (map = MEM32(0x1E45E8 + port * 4)) == 0 || (list = MEM32(map + 4)) == 0)
+        return -1;
+    for (c = 0; c < MEM32(map) && c < RACE_CHANNELS; c++) {
+        uint32_t ch = list + c * 0x3C, trg = MEM32(ch + 8);
+        int has = 0, other = 0;
+        for (t = 0, n = MEM32(ch); trg && t < n && t < 32; t++) {
+            if (MEM32(trg + t * 0xC + 8) == (uint32_t)action)
+                has = 1;
+            else
+                other++;
+        }
+        if (has && other < fewest) {   /* the channel that does the least else */
+            best = (int)c;
+            fewest = other;
+        }
+    }
+    return best;
+}
+
+static void race_gun_press(uint32_t cur, int action, int fallback)
+{
+    int c = race_action_channel(action);
+    if (c < 4)
+        c = fallback;
+    if (c >= 4 && c < RACE_CHANNELS)
+        MEMF(cur + c * 4) = 1.0f;
+}
+
+static void race_gun_keys(uint32_t cur)
+{
+    unsigned short rb = 0;
+    unsigned char ra[8] = { 0 };
+    int key[RACE_CHANNELS] = { 0 }, c;
+
+    if ((s_race_menu && MEM8(s_race_menu + 0x2B0)) || race_action_channel(0x16) >= 0)
+        return;                          /* a menu over the race, or the car's layout (gas) */
+    if (s_real_when && clock() - s_real_when < CLOCKS_PER_SEC / 4) {
+        rb = s_real_buttons;
+        for (c = 0; c < 8; c++)
+            ra[c] = s_real_analog[c];
+    }
+    for (c = 4; c < RACE_CHANNELS; c++) {
+        int real = c < 12 ? ra[c - 4] != 0 : (rb >> (c - 12)) & 1;
+        if (c == 16 || real || MEMF(cur + c * 4) == 0.0f)
+            continue;                    /* Start, the pad's own, or not pressed */
+        key[c] = 1;
+        MEMF(cur + c * 4) = 0.0f;
+    }
+    if (mkb_action("attack"))
+        race_gun_press(cur, 0x1F, 11);   /* FIRESECONDARY, the right trigger */
+    if (mkb_action("attack2"))
+        race_gun_press(cur, 0x38, 10);   /* AIMZOOMRIGHT, the left trigger */
+    if (key[9])
+        race_gun_press(cur, 0x22, -1);   /* white: TOGGLESECONDARYUP */
+    if (key[8])
+        race_gun_press(cur, 0x23, -1);   /* black: TOGGLESECONDARYDOWN */
+    if (key[19])
+        race_gun_press(cur, 0x32, -1);   /* right thumb (look back): CAMSPIN */
+}
+
 static void race_menu_mouse(uint32_t pad);
 
 static void race_fov_apply(void);
@@ -171,19 +259,8 @@ void sub_00051B40(void)
     s_input_frame++;
     if ((cur = MEM32(dev + 0xC)) != 0 && (MEMF(cur + 8) != 0.0f || MEMF(cur + 12) != 0.0f))
         s_mouse_leads = 0;   /* the right stick, past its deadzone */
-    if (s_input_frame - s_gun_frame <= 3 && mkb_action("attack") &&
-            (cur = MEM32(dev + 0xC)) != 0)
-        MEMF(cur + 0x2C) = 1.0f;
-    /* The scope: every gun layout (povcfg0-6.def) looks through it while the
-     * left trigger is held (GAMEACTION_AIMZOOMRIGHT), as the main game's
-     * right mouse does on a scoped weapon. mkb.ini's +attack2 (the right
-     * button, which drives X -- a gadget -- elsewhere) holds the left trigger
-     * while the gun camera runs, and keeps X out of it there. */
-    if (s_input_frame - s_gun_frame <= 3 && mkb_action("attack2") &&
-            (cur = MEM32(dev + 0xC)) != 0) {
-        MEMF(cur + 0x28) = 1.0f;
-        MEMF(cur + 0x18) = 0.0f;
-    }
+    if (s_input_frame - s_gun_frame <= 3 && (cur = MEM32(dev + 0xC)) != 0)
+        race_gun_keys(cur);
     if ((cur = MEM32(dev + 0xC)) != 0 && !de_input(cur))
         race_menu_mouse(cur);
 }
@@ -416,7 +493,26 @@ static void pad_btn_put(int b, unsigned v, unsigned short *buttons, unsigned cha
         *buttons |= (unsigned short)(1u << bit);
 }
 
+static void race_pad_layout(unsigned long port, unsigned short *buttons, unsigned char analog[8]);
+
+/* The pad's layout, then what the pad pressed kept for race_gun_keys: the
+ * filter runs on the real pad only, before the keys are merged in. */
 static void race_pad_filter(unsigned long port, unsigned short *buttons, unsigned char analog[8])
+{
+    int i;
+
+    race_pad_layout(port, buttons, analog);
+    if (port != 0)
+        return;
+    s_real_buttons = *buttons;
+    for (i = 0; i < 8; i++)
+        s_real_analog[i] = analog[i];
+    s_real_when = clock();
+    if (!s_real_when)
+        s_real_when = 1;
+}
+
+static void race_pad_layout(unsigned long port, unsigned short *buttons, unsigned char analog[8])
 {
     unsigned v[NF_PB_COUNT];
     uint32_t m = s_race_menu;
