@@ -20,6 +20,7 @@
  * writes anything, and in the original mode calls only the title's code.
  */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -3577,6 +3578,133 @@ void sub_00072F60(void)
     sub_00072F60_gen();
 }
 
+/* Typing a name (enhanced): the name keyboard on screen (the codename's,
+ * and wherever else the game shows it) takes the PC keyboard's letters. Its
+ * keys are elements of id 0x10000074 (+0x18) whose handler sub_0008CC50
+ * types into the name at 0x245200: a key's number (+0x20) 1000 deletes,
+ * 0x3E9 is a space, 0x3EA is done, any other adds the first letter of the
+ * key's label (message 0x2F to the key, sub_00072630). A typed character
+ * presses the key it labels -- its own case first, else the other -- as the
+ * pad's A does (sub_00070FE0): the press sound (sub_000730F0(0)), then
+ * message 0x4B (the key) to its page (+0x0C); Backspace presses delete
+ * (never on an empty name: there sub_0008CC50 writes before it), Enter done
+ * (as the pad's A, below).
+ * While the keyboard is up, a key that types gives no other command; the
+ * mouse, the pad, Escape and the arrows stay as they are. */
+#define NAME_KEY_ID 0x10000074u
+static int s_typing;            /* the name keyboard took the keys this frame, or a
+                                 * key held since then: see sub_000DE720 */
+
+static uint32_t name_key_find(uint32_t menu, char c)
+{
+    uint32_t e = MEM32(menu + 0x94), other = 0, want = 0;
+    int n;
+
+    if (c == '\b')
+        want = 1000;
+    else if (c == ' ')
+        want = 0x3E9;
+    else if (c == '\r')
+        want = 0x3EA;
+    if (!e)
+        return 0;
+    e -= MEM32(menu + 0xA0) * 4;
+    for (n = 0; e && n < 512; e = MEM32(e), n++) {
+        uint32_t sub, label, a[4];
+        char l;
+        if (MEM32(e + 0x18) != NAME_KEY_ID)
+            continue;
+        sub = MEM32(e + 0x20);
+        if (want || sub == 1000 || sub == 0x3E9 || sub == 0x3EA) {
+            if (want && sub == want)
+                return e;
+            continue;
+        }
+        a[0] = e; a[1] = 0x2F; a[2] = 0; a[3] = 0;
+        if (!(label = guest_call(sub_00072630, 4, a)) || !(l = (char)MEM8(label)))
+            continue;
+        if (l == c)
+            return e;
+        if (!other && toupper((unsigned char)l) == toupper((unsigned char)c))
+            other = e;
+    }
+    return other;
+}
+
+static int name_keyboard_frame(void)
+{
+    static int done;            /* Enter: frames left of the press on done */
+    uint32_t menu = 0, e, win = 0;
+    char typed[16];
+    int i, n, k;
+
+    for (i = 0; i < 5 && !menu; i++) {
+        uint32_t m = MEM32(MENU_WINDOW(i) + 0x1BC);
+        if (!menu_takes_input(i) || !m || !(e = MEM32(m + 0x94)))
+            continue;
+        e -= MEM32(m + 0xA0) * 4;
+        for (n = 0; e && n < 512; e = MEM32(e), n++)
+            if (MEM32(e + 0x18) == NAME_KEY_ID) {
+                menu = m;
+                win = MENU_WINDOW(i);
+                break;
+            }
+    }
+    if (!menu) {
+        done = 0;
+        return 0;
+    }
+    /* Enter is done as the pad's A on it: the window's pointer (+0x94, its
+     * place at +0x24/+0x26) on the key first, so the game chooses it, then
+     * the accept (command 0x1F) a frame later -- the game's own press, which
+     * leaves done chosen (a press sent by itself left a letter chosen, and
+     * after the question the game went back to the keyboard). */
+    if (done) {
+        if (--done == 1)            /* one frame: each frame held is a press */
+            MEMF(0x1FE6E4 + 0x1F * 4) = 1.0f;
+        nf_keys_type(typed, (int)sizeof typed);
+        return 1;
+    }
+    n = nf_keys_type(typed, (int)sizeof typed);
+    for (k = 0; k < n; k++) {
+        uint32_t key, a[4];
+        if (typed[k] == '\b' && !MEM8(0x245200))
+            continue;
+        if (!(key = name_key_find(menu, typed[k])))
+            continue;
+        if (typed[k] == '\r') {
+            uint32_t cur = MEM32(win + 0x94);
+            if (!cur)
+                continue;
+            MEM16(cur + 0x24) = (uint16_t)((int16_t)MEM16(menu + 0x70) + (int16_t)MEM16(key + 0x70)
+                                           + (int16_t)MEM16(key + 0x74) / 2);
+            MEM16(cur + 0x26) = (uint16_t)((int16_t)MEM16(menu + 0x72) + (int16_t)MEM16(key + 0x72)
+                                           + (int16_t)MEM16(key + 0x76) / 2);
+            done = 3;
+            break;
+        }
+        a[0] = 0;
+        guest_call(sub_000730F0, 1, a);
+        a[0] = MEM32(key + 0x0C); a[1] = 0x4B; a[2] = key; a[3] = 0;
+        guest_call(sub_00072630, 4, a);
+    }
+    return 1;
+}
+
+/* An action with a key held that types. */
+static int action_typed(const char *action)
+{
+    char name[32];
+    const char *t;
+    int n;
+
+    snprintf(name, sizeof name, "+%s", action);
+    for (n = 0; (t = mkb_bound_key(name, n)) != NULL; n++)
+        if (nf_keys_types(t))
+            return 1;
+    return 0;
+}
+
 void sub_000DE720(void)
 {
     static int pad_loaded;
@@ -3634,8 +3762,17 @@ void sub_000DE720(void)
         }
         return;
     }
+    /* A key the keyboard took stays its own until let go, the keyboard
+     * gone or not: Enter held on as the question after done closes (the
+     * game shows the keyboard again for a frame, then the codename's menu)
+     * would come back as a new press there and choose the keyboard again. */
+    if (name_keyboard_frame())
+        s_typing = 1;
+    else if (s_typing && !nf_keys_typing_held())
+        s_typing = 0;
     for (i = 0; i < sizeof k_mkb_cmds / sizeof k_mkb_cmds[0]; i++)
-        if ((!skip || strcmp(k_mkb_cmds[i].action, skip)) && mkb_action(k_mkb_cmds[i].action))
+        if ((!skip || strcmp(k_mkb_cmds[i].action, skip)) && mkb_action(k_mkb_cmds[i].action)
+                && !(s_typing && action_typed(k_mkb_cmds[i].action)))
             for (k = 0; k < 2 && k_mkb_cmds[i].cmd[k] != 0xFF; k++)
                 MEMF(0x1FE6E4 + k_mkb_cmds[i].cmd[k] * 4) = 1.0f;
     if (mkb_action("attack")) {
@@ -3791,8 +3928,10 @@ void sub_0006CF50(void)
     if (!nf_enhanced())
         return;
 
-    forward = mkb_action("forward") - mkb_action("back");
-    left = mkb_action("moveleft") - mkb_action("moveright");
+    forward = mkb_action("forward") * !(s_typing && action_typed("forward"))
+            - mkb_action("back") * !(s_typing && action_typed("back"));
+    left = mkb_action("moveleft") * !(s_typing && action_typed("moveleft"))
+            - mkb_action("moveright") * !(s_typing && action_typed("moveright"));
     f = (float)forward;
     l = (float)left;
     /* sub_000A9CF0 limits each axis alone: forward speed 0.1 f^2 + 0.005

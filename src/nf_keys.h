@@ -56,4 +56,14 @@ const char *nf_keys_vk_token(unsigned vk);
 /* F9 and F11 belong to the game (mouse on and off, full screen). */
 int nf_keys_reserved(const char *tok);
 
+/* Typing, for a name keyboard on screen: the characters of the keys that
+ * went down since the last call, in the keyboard's layout -- printable
+ * ASCII, '\b' for Backspace, '\r' for Enter; Escape and Tab do not type --
+ * while the game's window is in front. A call after a quarter second
+ * without one starts afresh: keys already down do not type. Returns how many.
+ * nf_keys_types: the key of that token is held and types. */
+int nf_keys_type(char *out, int cap);
+int nf_keys_types(const char *tok);
+int nf_keys_typing_held(void);    /* any key that types is held */
+
 #endif

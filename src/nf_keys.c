@@ -535,3 +535,98 @@ int nf_keys_reserved(const char *tok)
 {
     return tok && (!strcmp(tok, "f9") || !strcmp(tok, "f11"));
 }
+
+/* Typing. A key types when it gives a character on the keyboard's layout
+ * (Shift, Caps Lock and Alt Gr as held), printable ASCII, or is Backspace
+ * or Enter; Escape and Tab never do. */
+static HKL typing_layout(void)
+{
+    return GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
+}
+
+static char key_char(unsigned vk, const BYTE *state, HKL hkl)
+{
+    WCHAR w[4];
+
+    if (vk == VK_BACK)
+        return '\b';
+    if (vk == VK_RETURN)
+        return '\r';
+    if (vk == VK_ESCAPE || vk == VK_TAB || (vk >= VK_SHIFT && vk <= VK_MENU)
+            || (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_LWIN || vk == VK_RWIN
+            || vk < 8 || vk == VK_CAPITAL)
+        return 0;
+    /* flag 4: the layout's dead keys keep their state */
+    if (ToUnicodeEx(vk, MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl), state, w, 4, 4, hkl) == 1
+            && w[0] >= 0x20 && w[0] < 0x7F)
+        return (char)w[0];
+    return 0;
+}
+
+static void typing_state(BYTE state[256])
+{
+    memset(state, 0, 256);
+    if (GetAsyncKeyState(VK_SHIFT) < 0)
+        state[VK_SHIFT] = 0x80;
+    if (GetKeyState(VK_CAPITAL) & 1)
+        state[VK_CAPITAL] = 1;
+    if (GetAsyncKeyState(VK_RMENU) < 0)
+        state[VK_CONTROL] = state[VK_MENU] = 0x80;
+}
+
+static int game_in_front(void)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+int nf_keys_type(char *out, int cap)
+{
+    static unsigned char was[256];
+    static DWORD last;
+    DWORD now = GetTickCount();
+    int fresh = now - last > 250, n = 0, front = game_in_front();
+    unsigned vk;
+    BYTE state[256];
+    HKL hkl = typing_layout();
+
+    last = now;
+    typing_state(state);
+    for (vk = 8; vk < 256; vk++) {
+        int down = GetAsyncKeyState((int)vk) < 0;
+        char c;
+        if (down && !was[vk] && !fresh && front && n < cap && (c = key_char(vk, state, hkl)) != 0)
+            out[n++] = c;
+        was[vk] = (unsigned char)down;
+    }
+    return n;
+}
+
+int nf_keys_types(const char *tok)
+{
+    unsigned vk;
+    BYTE state[256];
+    HKL hkl = typing_layout();
+    const char *t;
+
+    typing_state(state);
+    for (vk = 8; vk < 256; vk++)
+        if (GetAsyncKeyState((int)vk) < 0 && (t = nf_keys_vk_token(vk)) != NULL
+                && !_stricmp(t, tok) && key_char(vk, state, hkl))
+            return 1;
+    return 0;
+}
+
+int nf_keys_typing_held(void)
+{
+    unsigned vk;
+    BYTE state[256];
+    HKL hkl = typing_layout();
+
+    typing_state(state);
+    for (vk = 8; vk < 256; vk++)
+        if (GetAsyncKeyState((int)vk) < 0 && key_char(vk, state, hkl))
+            return 1;
+    return 0;
+}
