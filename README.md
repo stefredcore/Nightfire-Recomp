@@ -6,6 +6,12 @@ translated to C and built on your own PC from your own disc. This is not an emul
 
 **No game files are included.** You need your own copy of the game.
 
+<h2>Project Goal</h2>
+
+This project aims to recreate the experience of playing on the original hardware as closely as possible, while adding modern improvements. Dozens of side-by-side screenshot comparisons were used to check the recomp against the original.
+
+**Note:** This project is still a work in progress. Despite all the effort put into accuracy, it's not perfect yet, and some differences in visuals or behavior are likely. Feedback and bug reports are very welcome!
+
 <h2>Features</h2>
 
 - Supports the PAL and US versions of the game
@@ -23,7 +29,7 @@ translated to C and built on your own PC from your own disc. This is not an emul
 - Key and button mapping in the pause menu
 - Launcher for video settings and easy updates
 - Easy-to-use installer that brings everything it needs
-- Original mode to play the game as it was on the console
+- Classic mode to play the game as it was on the console
 - Split-Screen multiplayer
   
 <h2>What you need</h2>
@@ -47,7 +53,7 @@ When it is done, start the game with **Nightfire Launcher** on your desktop.
 
 The launcher has two modes:
 
-- **Original**: the game as on the console, with a controller only.
+- **Classic**: the game as on the console, with a controller only.
 - **Enhanced**: adds mouse and keyboard, higher resolution, widescreen and other options.
 
 In the game:

@@ -36,7 +36,7 @@
 #define WM_JOB_STEP (WM_APP + 2)        /* wParam: 0..100 */
 #define WM_JOB_DONE (WM_APP + 3)        /* wParam: job, lParam: result */
 
-enum { ID_VANILLA = 100, ID_ENHANCED, ID_PLAY, ID_SETTINGS, ID_UPDATE, ID_TIMER,
+enum { ID_CLASSIC = 100, ID_ENHANCED, ID_PLAY, ID_SETTINGS, ID_UPDATE, ID_TIMER,
        ID_S_RES, ID_S_ANISO, ID_S_WIDE, ID_S_FLICKER, ID_S_VSYNC, ID_S_FULL, ID_S_DRVAA, ID_S_HZ60 };
 enum { JOB_VERSION, JOB_CHECK, JOB_UPDATE };
 
@@ -44,7 +44,7 @@ enum { JOB_VERSION, JOB_CHECK, JOB_UPDATE };
 #define WIN_W    420
 
 static HINSTANCE s_inst;
-static HWND s_win, s_vanilla, s_enhanced, s_play, s_settings, s_update, s_text, s_bar, s_status;
+static HWND s_win, s_classic, s_enhanced, s_play, s_settings, s_update, s_text, s_bar, s_status;
 static HWND s_dlg;
 static HFONT s_font, s_big, s_small;
 static wchar_t s_root[MAX_PATH], s_ini[MAX_PATH], s_mkb[MAX_PATH], s_log[MAX_PATH];
@@ -133,9 +133,9 @@ static void update_ui(void)
     EnableWindow(s_play, !busy && !s_running && !s_missing);
     EnableWindow(s_settings, !busy && enhanced() && !s_dlg);
     EnableWindow(s_update, !busy && !s_running);
-    EnableWindow(s_vanilla, !busy && !s_running);
+    EnableWindow(s_classic, !busy && !s_running);
     EnableWindow(s_enhanced, !busy && !s_running);
-    SendMessageW(s_play, BCM_SETNOTE, 0, (LPARAM)(enhanced() ? L"Start the Enhanced Edition" : L"Start the Vanilla Edition"));
+    SendMessageW(s_play, BCM_SETNOTE, 0, (LPARAM)(enhanced() ? L"Start the Enhanced Edition" : L"Start the Classic Edition"));
     SendMessageW(s_settings, BCM_SETNOTE, 0,
                  (LPARAM)(enhanced() ? L"Change resolution and controls" : L"Enhanced only"));
     if (s_pending > 0) {
@@ -151,7 +151,7 @@ static void update_ui(void)
     SendMessageW(s_update, BCM_SETNOTE, 0, (LPARAM)t);
     SendMessageW(s_status, SB_SETTEXTW, 0, (LPARAM)(s_launching ? L"Starting ..." : busy ? L"Working ..." : s_running ? L"Game running"
                  : s_missing == 1 ? L"Not built yet" : s_missing == 2 ? L"game\\default.xbe missing" : L"Ready"));
-    SendMessageW(s_status, SB_SETTEXTW, 1, (LPARAM)(enhanced() ? L"Enhanced" : L"Vanilla"));
+    SendMessageW(s_status, SB_SETTEXTW, 1, (LPARAM)(enhanced() ? L"Enhanced" : L"Classic"));
 }
 
 static void say(const wchar_t *text)
@@ -909,7 +909,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 
         s_win = h;
         add(h, L"STATIC", L"EDITION", SS_RIGHT, 36, y + 6, 104, 18, 0);
-        s_vanilla = add(h, L"BUTTON", L"Vanilla", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP, 150, y, 96, 28, ID_VANILLA);
+        s_classic = add(h, L"BUTTON", L"Classic", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP, 150, y, 96, 28, ID_CLASSIC);
         s_enhanced = add(h, L"BUTTON", L"Enhanced", BS_AUTORADIOBUTTON | BS_PUSHLIKE, 246, y, 96, 28, ID_ENHANCED);
         y += 38;
         s_play = add(h, L"BUTTON", L"Play Nightfire", BS_COMMANDLINK | WS_TABSTOP, 12, y, WIN_W - 24, 58, ID_PLAY);
@@ -950,7 +950,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
     case WM_COMMAND:
         switch (LOWORD(w)) {
-        case ID_VANILLA:
+        case ID_CLASSIC:
         case ID_ENHANCED:
             save_mode();
             update_ui();
@@ -1086,7 +1086,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     ini_get(ini_index(L"Mode"), mode, 16);
     if (!mode[0])
         wcscpy(mode, L"original");
-    SendMessageW(_wcsicmp(mode, L"enhanced") ? s_vanilla : s_enhanced, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(_wcsicmp(mode, L"enhanced") ? s_classic : s_enhanced, BM_SETCHECK, BST_CHECKED, 0);
     s_running = game_running();
     update_ui();
     ShowWindow(s_win, show);
