@@ -381,7 +381,7 @@ static void race_menu_mouse(uint32_t pad)
     uint32_t m = s_race_menu;
     int x, y, down, press, i;
 
-    if (!m || !MEM8(m + 0x2B0) || MEM32(m + 0x478) != 1) {
+    if (!m || !MEM8(m + 0x2B0)) {
         armed = on = vsteps = hsteps = accept = 0;
         nf_backend_menu_box(0, 0, 0, 0, 0);
         return;
@@ -872,7 +872,7 @@ static const char *de_mkb_path(void)
 static int de_tab(void)
 {
     uint32_t m = s_race_menu;
-    return nf_enhanced() && m && MEM8(m + 0x2B0) && MEM32(m + 0x478) == 1 && MEM32(m + 0x470) == 2
+    return nf_enhanced() && m && MEM8(m + 0x2B0) && MEM32(m + 0x470) == 2
            && !MEM32(m + 0x484) && !MEM8(m + 0x454);
 }
 
